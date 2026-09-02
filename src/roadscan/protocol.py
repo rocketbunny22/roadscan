@@ -7,13 +7,19 @@ from roadscan.models import DiagnosticTroubleCode, LiveValue, ReadinessStatus
 PID_LABELS = {
     0x04: ("engine_load", "Calculated engine load", "%"),
     0x05: ("coolant_temp", "Coolant temperature", "°C"),
+    0x06: ("short_term_fuel_trim", "Short-term fuel trim bank 1", "%"),
+    0x07: ("long_term_fuel_trim", "Long-term fuel trim bank 1", "%"),
     0x0B: ("intake_pressure", "Intake manifold pressure", "kPa"),
     0x0C: ("rpm", "Engine RPM", "rpm"),
     0x0D: ("speed", "Vehicle speed", "km/h"),
+    0x0E: ("timing_advance", "Timing advance", "°"),
     0x0F: ("intake_temp", "Intake-air temperature", "°C"),
     0x10: ("maf", "Mass air flow", "g/s"),
     0x11: ("throttle", "Throttle position", "%"),
     0x2F: ("fuel_level", "Fuel level", "%"),
+    0x21: ("distance_with_mil", "Distance with MIL on", "km"),
+    0x31: ("distance_since_clear", "Distance since diagnostic information cleared", "km"),
+    0x33: ("barometric_pressure", "Barometric pressure", "kPa"),
     0x42: ("module_voltage", "Control-module voltage", "V"),
 }
 
@@ -50,13 +56,19 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
     required_lengths = {
         0x04: 1,
         0x05: 1,
+        0x06: 1,
+        0x07: 1,
         0x0B: 1,
         0x0C: 2,
         0x0D: 1,
+        0x0E: 1,
         0x0F: 1,
         0x10: 2,
         0x11: 1,
         0x2F: 1,
+        0x21: 2,
+        0x31: 2,
+        0x33: 1,
         0x42: 2,
     }
     if pid not in PID_LABELS:
@@ -71,16 +83,24 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
     data = response[2:]
     if pid in (0x04, 0x11, 0x2F):
         value = round(data[0] * 100 / 255, 1)
+    elif pid in (0x06, 0x07):
+        value = round(data[0] * 100 / 128 - 100, 1)
     elif pid in (0x05, 0x0F):
         value = data[0] - 40
     elif pid == 0x0B or pid == 0x0D:
         value = data[0]
+    elif pid == 0x0E:
+        value = data[0] / 2 - 64
     elif pid == 0x0C:
         value = ((data[0] << 8) + data[1]) / 4
     elif pid == 0x10:
         value = ((data[0] << 8) + data[1]) / 100
     elif pid == 0x42:
         value = ((data[0] << 8) + data[1]) / 1000
+    elif pid in (0x21, 0x31):
+        value = (data[0] << 8) + data[1]
+    elif pid == 0x33:
+        value = data[0]
     key, label, unit = PID_LABELS[pid]
     return LiveValue(key, label, value, unit)
 

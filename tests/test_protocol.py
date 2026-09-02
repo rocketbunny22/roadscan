@@ -16,6 +16,9 @@ def test_decodes_common_values() -> None:
     temp = decode_live_value(0x05, bytes.fromhex("41055A"))
     assert rpm.value == 1726
     assert temp.value == 50
+    assert decode_live_value(0x06, bytes.fromhex("410680")).value == 0.0
+    assert decode_live_value(0x0E, bytes.fromhex("410E80")).value == 0.0
+    assert decode_live_value(0x21, bytes.fromhex("4121000A")).value == 10
 
 
 def test_decodes_supported_pid_bitmap() -> None:

@@ -36,6 +36,8 @@ class DiagnosticService:
         self._progress(on_progress, "Discovering supported PIDs")
         try:
             self._read_supported_pids(result, cancelled)
+        except ScanCancelledError:
+            raise
         except RoadScanError as error:
             result.warnings.append(f"Could not determine supported PIDs: {error}")
 
@@ -45,6 +47,8 @@ class DiagnosticService:
             try:
                 response = require_response(self.request(b"\x01\x01"), 0x01)
                 result.readiness = decode_readiness_status(response)
+            except ScanCancelledError:
+                raise
             except RoadScanError as error:
                 result.warnings.append(f"Could not read readiness monitors: {error}")
 
@@ -56,6 +60,8 @@ class DiagnosticService:
             try:
                 response = require_response(self.request(bytes((0x01, pid))), 0x01)
                 result.live_values.append(decode_live_value(pid, response))
+            except ScanCancelledError:
+                raise
             except RoadScanError as error:
                 result.warnings.append(f"PID 0x{pid:02X}: {error}")
 
@@ -68,6 +74,8 @@ class DiagnosticService:
                     result.trouble_codes.extend(
                         decode_dtcs(require_response(responses, service), status)
                     )
+            except ScanCancelledError:
+                raise
             except RoadScanError as error:
                 result.warnings.append(f"Could not read {status} DTCs: {error}")
 
@@ -75,6 +83,8 @@ class DiagnosticService:
             self._check_cancelled(cancelled)
             self._progress(on_progress, "Reading vehicle identification number")
             result.vin = decode_vin(require_response(self.request(b"\x09\x02"), 0x09))
+        except ScanCancelledError:
+            raise
         except RoadScanError as error:
             result.warnings.append(f"Could not read VIN: {error}")
         return result

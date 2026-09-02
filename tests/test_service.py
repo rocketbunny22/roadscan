@@ -59,3 +59,15 @@ def test_scan_can_be_cancelled_before_transport_io() -> None:
             pass
         else:
             raise AssertionError("A cancelled scan must stop before issuing requests")
+
+
+def test_scan_cancellation_during_discovery_propagates() -> None:
+    transport = demo_transport()
+    decisions = iter((False, False, True))
+    with transport:
+        try:
+            DiagnosticService(transport).scan(cancelled=lambda: next(decisions))
+        except ScanCancelledError:
+            pass
+        else:
+            raise AssertionError("Cancellation during discovery must not become a warning")
