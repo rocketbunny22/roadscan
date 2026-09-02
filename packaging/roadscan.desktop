@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RoadScan
+Comment=Read-only OBD-II diagnostics
+Exec=RoadScan
+Icon=roadscan
+Terminal=false
+Categories=Utility;System;
+

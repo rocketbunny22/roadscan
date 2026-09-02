@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+from roadscan.demo import demo_transport
+from roadscan.service import DiagnosticService
+from roadscan.storage import ScanHistory
+from roadscan.transports.elm327 import Elm327Transport
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="roadscan", description="Safe, read-only OBD-II scanner")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("demo", help="Run a recorded diagnostic session")
+    scan = commands.add_parser("scan", help="Scan through an ELM327-compatible serial adapter")
+    scan.add_argument("--serial-port", required=True)
+    gui = commands.add_parser("gui", help="Launch the desktop dashboard")
+    gui.add_argument("--demo", action="store_true", help="Use the recorded session")
+    gui.add_argument("--serial-port")
+    return parser
+
+
+def _run_scan(transport) -> int:
+    with transport:
+        result = DiagnosticService(transport).scan()
+    try:
+        ScanHistory(Path.home() / ".local/share/roadscan/scans.db").save(result)
+    except (OSError, sqlite3.Error) as error:
+        # A diagnostic scan remains useful in restricted or portable environments.
+        # Do not make a read-only scan fail solely because history storage is unavailable.
+        print(f"Warning: could not save local scan history: {error}", file=sys.stderr)
+    print(json.dumps(result.as_dict(), indent=2))
+    return 0
+
+
+def main() -> int:
+    args = _parser().parse_args()
+    if args.command == "demo":
+        return _run_scan(demo_transport())
+    if args.command == "scan":
+        return _run_scan(Elm327Transport(args.serial_port))
+    from roadscan.ui import run_gui
+    transport = demo_transport() if args.demo else Elm327Transport(args.serial_port) if args.serial_port else None
+    return run_gui(transport)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

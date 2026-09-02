@@ -1,0 +1,27 @@
+import pytest
+
+from roadscan.errors import ProtocolError
+from roadscan.protocol import decode_dtcs, decode_live_value, decode_supported_pids, decode_vin
+
+
+def test_decodes_common_values() -> None:
+    rpm = decode_live_value(0x0C, bytes.fromhex("410C1AF8"))
+    temp = decode_live_value(0x05, bytes.fromhex("41055A"))
+    assert rpm.value == 1726
+    assert temp.value == 50
+
+
+def test_decodes_supported_pid_bitmap() -> None:
+    assert {0x04, 0x05, 0x0C, 0x0D}.issubset(decode_supported_pids(bytes.fromhex("410018183200")))
+
+
+def test_decodes_dtcs_and_vin() -> None:
+    dtc = decode_dtcs(bytes.fromhex("4301330000"), "stored")[0]
+    assert dtc.code == "P0133"
+    assert dtc.description == "Oxygen sensor circuit slow response (Bank 1, Sensor 1)"
+    assert decode_vin(bytes.fromhex("490201314847434D383236333341303034333532")) == "1HGCM82633A004352"
+
+
+def test_invalid_response_is_rejected() -> None:
+    with pytest.raises(ProtocolError):
+        decode_live_value(0x0C, bytes.fromhex("410D3C"))
