@@ -4,6 +4,7 @@ from roadscan.errors import ProtocolError
 from roadscan.protocol import (
     decode_dtcs,
     decode_live_value,
+    decode_readiness_status,
     decode_supported_pids,
     decode_vin,
     require_response,
@@ -49,3 +50,11 @@ def test_truncated_live_value_and_dtc_are_rejected() -> None:
 def test_negative_response_is_reported() -> None:
     with pytest.raises(ProtocolError, match="NRC 0x12"):
         require_response([bytes.fromhex("7F0112")], 0x01)
+
+
+def test_decodes_readiness_status() -> None:
+    status = decode_readiness_status(bytes.fromhex("410181042020"))
+    assert status.mil_on
+    assert status.stored_dtc_count == 1
+    assert status.ignition_type == "spark"
+    assert status.incomplete_monitors == ("Components",)

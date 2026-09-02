@@ -15,7 +15,8 @@ arbitrary CAN transmission.
 - Generic OBD-II modes 01, 03, 07, 09, and 0A
 - Supported-PID handling, common live values, VINs, and DTC descriptions
 - Local SQLite scan history
-- A basic PySide6 desktop dashboard and a CLI
+- A responsive PySide6 desktop dashboard with cancellable scans, live monitoring, and history
+- CLI scan-history listing and JSON/CSV export
 
 SocketCAN and ELM327 both run through the same read-only diagnostic service. SocketCAN
 currently supports standard 11-bit OBD identifiers (functional requests at `0x7DF`,
@@ -48,6 +49,7 @@ For a SocketCAN interface that is already configured by the system or adapter dr
 
 ```bash
 roadscan scan --can-channel can0
+roadscan gui --can-channel can0
 ```
 
 RoadScan does not configure CAN interfaces or transmit arbitrary CAN frames. Its only
@@ -84,7 +86,5 @@ modify your development environment. Its pip step needs network access the first
 
 ## Development roadmap
 
-1. Validate this core against real ELM327 and SocketCAN hardware.
-2. Add SocketCAN/ISO-TP transport and replay captures from several vehicle makes.
-3. Add non-blocking background polling to the desktop UI.
-4. Package with AppImage and ship a tested adapter compatibility matrix.
+1. Validate ELM327 and SocketCAN against real hardware and add captures from several vehicle makes.
+2. Package with AppImage and publish the adapter compatibility matrix (see `docs/compatibility.md`).

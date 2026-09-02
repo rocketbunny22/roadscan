@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from roadscan.dtc_catalog import describe_dtc
 from roadscan.errors import ProtocolError
-from roadscan.models import DiagnosticTroubleCode, LiveValue
+from roadscan.models import DiagnosticTroubleCode, LiveValue, ReadinessStatus
 
 PID_LABELS = {
     0x04: ("engine_load", "Calculated engine load", "%"),
@@ -83,6 +83,32 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
         value = ((data[0] << 8) + data[1]) / 1000
     key, label, unit = PID_LABELS[pid]
     return LiveValue(key, label, value, unit)
+
+
+def decode_readiness_status(response: bytes) -> ReadinessStatus:
+    """Decode Mode 01 PID 01 without treating monitor support as completion."""
+    if len(response) < 6 or response[:2] != b"\x41\x01":
+        raise ProtocolError("Invalid Mode 01 monitor-status response")
+    a, b, c, d = response[2:6]
+    ignition_type = "compression" if b & 0x08 else "spark"
+    # C advertises monitor support and D reports the corresponding incomplete tests.
+    monitors = (
+        ("Misfire", 0x80),
+        ("Fuel system", 0x40),
+        ("Components", 0x20),
+        ("Catalyst", 0x10),
+        ("Heated catalyst", 0x08),
+        ("Evaporative system", 0x04),
+        ("Secondary air system", 0x02),
+        ("A/C refrigerant", 0x01),
+    )
+    incomplete = [name for name, bit in monitors if c & bit and d & bit]
+    return ReadinessStatus(
+        mil_on=bool(a & 0x80),
+        stored_dtc_count=a & 0x7F,
+        ignition_type=ignition_type,
+        incomplete_monitors=tuple(incomplete),
+    )
 
 
 def decode_dtcs(response: bytes, status: str) -> list[DiagnosticTroubleCode]:

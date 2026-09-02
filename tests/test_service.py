@@ -1,6 +1,6 @@
 from roadscan.adapters import AdapterCandidate
 from roadscan.demo import demo_transport
-from roadscan.errors import SafetyError
+from roadscan.errors import SafetyError, ScanCancelledError
 from roadscan.safety import ReadOnlyPolicy
 from roadscan.service import DiagnosticService
 from roadscan.transports.replay import ReplayTransport
@@ -48,3 +48,14 @@ def test_scan_reads_later_pid_ranges() -> None:
     assert [(value.key, value.value) for value in result.live_values] == [
         ("module_voltage", 12.624)
     ]
+
+
+def test_scan_can_be_cancelled_before_transport_io() -> None:
+    transport = demo_transport()
+    with transport:
+        try:
+            DiagnosticService(transport).scan(cancelled=lambda: True)
+        except ScanCancelledError:
+            pass
+        else:
+            raise AssertionError("A cancelled scan must stop before issuing requests")

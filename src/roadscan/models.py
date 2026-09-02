@@ -20,12 +20,21 @@ class LiveValue:
     unit: str | None = None
 
 
+@dataclass(frozen=True)
+class ReadinessStatus:
+    mil_on: bool
+    stored_dtc_count: int
+    ignition_type: str
+    incomplete_monitors: tuple[str, ...]
+
+
 @dataclass
 class ScanResult:
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     adapter_name: str = "Unknown adapter"
     vin: str | None = None
     supported_pids: set[int] = field(default_factory=set)
+    readiness: ReadinessStatus | None = None
     live_values: list[LiveValue] = field(default_factory=list)
     trouble_codes: list[DiagnosticTroubleCode] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)

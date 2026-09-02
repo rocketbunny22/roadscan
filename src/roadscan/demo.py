@@ -4,7 +4,8 @@ from roadscan.transports.replay import ReplayTransport
 def demo_transport() -> ReplayTransport:
     return ReplayTransport(
         {
-            b"\x01\x00": [bytes.fromhex("4100 18183200")],
+            b"\x01\x00": [bytes.fromhex("4100 98183200")],
+            b"\x01\x01": [bytes.fromhex("4101 00 00 00 00")],
             b"\x01\x04": [bytes.fromhex("4104 80")],
             b"\x01\x05": [bytes.fromhex("4105 5A")],
             b"\x01\x0b": [bytes.fromhex("410B 2D")],

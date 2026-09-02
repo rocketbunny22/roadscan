@@ -1,0 +1,20 @@
+# Hardware compatibility checklist
+
+RoadScan’s automated tests use deterministic replay and fake CAN/serial
+transcripts. Real hardware validation is intentionally tracked separately because
+it requires a parked vehicle and a representative adapter.
+
+Before calling an adapter supported, record:
+
+- adapter model, firmware version, transport (ELM327 serial or SocketCAN), and baud rate;
+- Linux distribution, kernel, and serial/CAN device permissions;
+- successful initialization and clean disconnect;
+- Mode 01 supported-PID ranges, live values, VIN, and all three DTC modes;
+- multi-frame VIN/DTC behavior and no-data/negative-response handling.
+
+| Adapter / vehicle | Transport | Initialization | PID/DTC/VIN | ISO-TP | Result |
+|---|---|---|---|---|---|
+| Pending hardware capture | — | — | — | — | Not yet validated |
+
+Only generic read-only services are in scope. Do not test with a running vehicle,
+and do not use RoadScan to clear codes, actuate devices, or transmit arbitrary CAN.
