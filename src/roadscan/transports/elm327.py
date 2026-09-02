@@ -26,7 +26,12 @@ class Elm327Transport(ObdTransport):
             self._serial = serial.Serial(self.port, self.baudrate, timeout=0.2)
             # Preserve line endings: they delimit replies from separate ECUs.
             for command in ("ATZ", "ATE0", "ATL1", "ATS0", "ATH0", "ATSP0"):
-                self._command(command, timeout_seconds=3.0)
+                response = self._command(command, timeout_seconds=3.0)
+                if (command == "ATZ" and response.strip() in {"", "?"}) or (
+                    command != "ATZ" and "OK" not in response.upper()
+                ):
+                    detail = response.strip() or "empty response"
+                    raise TransportError(f"Adapter rejected {command}: {detail}")
         except Exception as error:
             self.close()
             raise TransportError(f"Unable to initialize {self.port}: {error}") from error
@@ -45,17 +50,48 @@ class Elm327Transport(ObdTransport):
         """Normalize ELM response lines while retaining distinct ECU replies."""
         cleaned = raw.upper().replace("\r", "\n")
         cleaned = re.sub(r"SEARCHING\.*", "", cleaned)
-        compact = re.sub(r"\s+", "", cleaned)
-        if "NODATA" in compact:
-            return []
         status_text = re.sub(r"[^A-Z]", "", cleaned)
-        for status in ("STOPPED", "UNABLETOCONNECT", "BUSINITERROR", "CANERROR"):
+        statuses = {
+            "STOPPED": "STOPPED",
+            "UNABLETOCONNECT": "UNABLE TO CONNECT",
+            "BUSINITERROR": "BUS INIT ERROR",
+            "CANERROR": "CAN ERROR",
+            "BUFFERFULL": "BUFFER FULL",
+            "DATAERROR": "DATA ERROR",
+            "LVRESET": "LOW-VOLTAGE RESET",
+        }
+        for status, display in statuses.items():
             if status in status_text:
-                raise TransportError(f"Adapter reported {status.replace('TO', ' TO ')}")
+                raise TransportError(f"Adapter reported {display}")
 
         responses: list[bytes] = []
+        indexed = bytearray()
+        next_index: int | None = None
         for line in cleaned.splitlines():
-            normalized = re.sub(r"\s+", "", line)
+            stripped = line.strip()
+            if not stripped or re.sub(r"\s+", "", stripped) == "NODATA":
+                continue
+            match = re.fullmatch(r"([0-9A-F]):\s*([0-9A-F\s]+)", stripped)
+            if match:
+                index = int(match.group(1), 16)
+                if index == 0:
+                    if indexed:
+                        responses.append(bytes(indexed))
+                    indexed.clear()
+                    next_index = 0
+                if next_index is None or index != next_index:
+                    raise TransportError(f"Out-of-order indexed adapter response: {raw!r}")
+                fragment = re.sub(r"\s+", "", match.group(2))
+                if len(fragment) % 2:
+                    raise TransportError(f"Malformed indexed adapter response: {raw!r}")
+                indexed.extend(bytes.fromhex(fragment))
+                next_index = (index + 1) & 0x0F
+                continue
+            if indexed:
+                responses.append(bytes(indexed))
+                indexed.clear()
+                next_index = None
+            normalized = re.sub(r"\s+", "", stripped)
             if not normalized:
                 continue
             if not re.fullmatch(r"[0-9A-F]+", normalized):
@@ -63,6 +99,8 @@ class Elm327Transport(ObdTransport):
             if len(normalized) % 2:
                 raise TransportError(f"Malformed adapter response: {raw!r}")
             responses.append(bytes.fromhex(normalized))
+        if indexed:
+            responses.append(bytes(indexed))
         return responses
 
     def _command(self, command: str, timeout_seconds: float) -> str:

@@ -20,3 +20,8 @@ def test_history_lists_and_exports_scans(tmp_path: Path) -> None:
     output = tmp_path / "scans.csv"
     assert history.export_csv(output, records) == 1
     assert "P0133" in output.read_text(encoding="utf-8")
+    assert "live_values" in output.read_text(encoding="utf-8")
+
+    json_output = tmp_path / "scans.json"
+    assert history.export_json(json_output) == 1
+    assert "1HGCM82633A004352" in json_output.read_text(encoding="utf-8")

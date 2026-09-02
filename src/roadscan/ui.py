@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from queue import Empty, Queue
 from threading import Event
 
 from roadscan.adapters import AdapterCandidate, discover_serial_adapters
-from roadscan.errors import RoadScanError
+from roadscan.errors import ProtocolError, RoadScanError
 from roadscan.models import LiveValue, ScanResult
 from roadscan.protocol import PID_LABELS, decode_live_value, require_response
 from roadscan.service import DiagnosticService
@@ -14,9 +15,9 @@ from roadscan.transports.base import ObdTransport
 from roadscan.transports.elm327 import Elm327Transport
 
 
-def run_gui(transport: ObdTransport | None) -> int:
+def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
     try:
-        from PySide6.QtCore import QObject, QThread, Signal, Slot
+        from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
         from PySide6.QtWidgets import (
             QApplication,
             QComboBox,
@@ -36,10 +37,11 @@ def run_gui(transport: ObdTransport | None) -> int:
         completed = Signal(object)
         failed = Signal(str)
 
-        def __init__(self, active_transport: ObdTransport) -> None:
+        def __init__(self, active_transport: ObdTransport, persist_result: bool) -> None:
             super().__init__()
             self.transport = active_transport
             self.cancelled = Event()
+            self.persist_result = persist_result
 
         def cancel(self) -> None:
             self.cancelled.set()
@@ -51,12 +53,13 @@ def run_gui(transport: ObdTransport | None) -> int:
                     result = DiagnosticService(self.transport).scan(
                         on_progress=self.progress.emit, cancelled=self.cancelled.is_set
                     )
-                try:
-                    ScanHistory(DEFAULT_HISTORY_PATH).save(result)
-                except (OSError, sqlite3.Error) as error:
-                    result.warnings.append(f"Could not save local scan history: {error}")
+                if self.persist_result:
+                    try:
+                        ScanHistory(DEFAULT_HISTORY_PATH).save(result)
+                    except (OSError, sqlite3.Error) as error:
+                        result.warnings.append(f"Could not save local scan history: {error}")
                 self.completed.emit(result)
-            except RoadScanError as error:
+            except Exception as error:  # noqa: BLE001 - worker boundary must always signal completion
                 self.failed.emit(str(error))
 
     class PollWorker(QObject):
@@ -94,10 +97,10 @@ def run_gui(transport: ObdTransport | None) -> int:
                                     service.request(bytes((0x01, pid))), 0x01
                                 )
                                 self.value_received.emit(decode_live_value(pid, response))
-                            except RoadScanError:
+                            except ProtocolError:
                                 continue
                         self.stop_requested.wait(0.5)
-            except RoadScanError as error:
+            except Exception as error:  # noqa: BLE001 - worker boundary must always stop its thread
                 self.failed.emit(str(error))
             finally:
                 self.stopped.emit()
@@ -116,6 +119,9 @@ def run_gui(transport: ObdTransport | None) -> int:
             self.thread: QThread | None = None
             self.poller: PollWorker | None = None
             self.poll_thread: QThread | None = None
+            self.pending_scan: ObdTransport | None = None
+            self.closing = False
+            self.worker_events: Queue[tuple[str, object]] = Queue()
 
             root = QWidget()
             layout = QVBoxLayout(root)
@@ -144,6 +150,9 @@ def run_gui(transport: ObdTransport | None) -> int:
             self.output = QTextEdit(readOnly=True)
             layout.addWidget(self.output)
             self.setCentralWidget(root)
+            self.event_timer = QTimer(self)
+            self.event_timer.timeout.connect(self.process_worker_events)
+            self.event_timer.start(20)
             self.refresh_adapters()
 
         def refresh_adapters(self) -> None:
@@ -181,20 +190,33 @@ def run_gui(transport: ObdTransport | None) -> int:
             if active is None:
                 self.output.setPlainText("No USB adapter selected.")
                 return
-            self.stop_monitoring()
+            if self.poller is not None:
+                self.pending_scan = active
+                self.stop_monitoring()
+                self.status.setText("Stopping live monitoring before the scan…")
+                return
+            self.start_scan(active)
+
+        def start_scan(self, active: ObdTransport) -> None:
             self.active_transport = active
             self.live_values.clear()
-            self.worker = ScanWorker(active)
+            self.worker = ScanWorker(active, save_history)
             self.thread = QThread(self)
             self.worker.moveToThread(self.thread)
             self.thread.started.connect(self.worker.run)
-            self.worker.progress.connect(self.status.setText)
-            self.worker.completed.connect(self.scan_completed)
-            self.worker.failed.connect(self.scan_failed)
+            self.worker.progress.connect(
+                lambda message: self.worker_events.put(("scan_progress", message))
+            )
+            self.worker.completed.connect(
+                lambda result: self.worker_events.put(("scan_completed", result))
+            )
+            self.worker.failed.connect(
+                lambda message: self.worker_events.put(("scan_failed", message))
+            )
             self.worker.completed.connect(self.thread.quit)
             self.worker.failed.connect(self.thread.quit)
             self.thread.finished.connect(self.worker.deleteLater)
-            self.thread.finished.connect(self.scan_finished)
+            self.thread.finished.connect(lambda: self.worker_events.put(("scan_finished", None)))
             self.scan_button.setText("Cancel scan")
             self.monitor_button.setEnabled(False)
             self.status.setText("Starting read-only scan…")
@@ -230,13 +252,17 @@ def run_gui(transport: ObdTransport | None) -> int:
             self.poll_thread = QThread(self)
             self.poller.moveToThread(self.poll_thread)
             self.poll_thread.started.connect(self.poller.run)
-            self.poller.value_received.connect(self.live_value_received)
+            self.poller.value_received.connect(
+                lambda value: self.worker_events.put(("live_value", value))
+            )
             self.poller.failed.connect(
-                lambda message: self.status.setText(f"Live monitoring stopped: {message}")
+                lambda message: self.worker_events.put(("poll_failed", message))
             )
             self.poller.stopped.connect(self.poll_thread.quit)
             self.poll_thread.finished.connect(self.poller.deleteLater)
-            self.poll_thread.finished.connect(self.poll_finished)
+            self.poll_thread.finished.connect(
+                lambda: self.worker_events.put(("poll_finished", None))
+            )
             self.monitor_button.setText("Stop live monitoring")
             self.status.setText("Live monitoring is running in the background.")
             self.poll_thread.start()
@@ -245,6 +271,27 @@ def run_gui(transport: ObdTransport | None) -> int:
             if self.poller is not None:
                 self.poller.stop()
                 self.monitor_button.setEnabled(False)
+
+        @Slot(str)
+        def poll_failed(self, message: str) -> None:
+            self.status.setText(f"Live monitoring stopped: {message}")
+
+        def process_worker_events(self) -> None:
+            handlers = {
+                "scan_progress": lambda value: self.status.setText(str(value)),
+                "scan_completed": self.scan_completed,
+                "scan_failed": lambda value: self.scan_failed(str(value)),
+                "scan_finished": lambda _: self.scan_finished(),
+                "live_value": self.live_value_received,
+                "poll_failed": lambda value: self.poll_failed(str(value)),
+                "poll_finished": lambda _: self.poll_finished(),
+            }
+            while True:
+                try:
+                    event, value = self.worker_events.get_nowait()
+                except Empty:
+                    return
+                handlers[event](value)
 
         @Slot(object)
         def live_value_received(self, value: LiveValue) -> None:
@@ -257,6 +304,10 @@ def run_gui(transport: ObdTransport | None) -> int:
             self.poll_thread = None
             self.monitor_button.setText("Start live monitoring")
             self.monitor_button.setEnabled(self.last_result is not None and bool(self.live_values))
+            if self.pending_scan is not None and not self.closing:
+                active = self.pending_scan
+                self.pending_scan = None
+                self.start_scan(active)
 
         def render_result(self, monitoring: bool = False) -> None:
             if self.last_result is None:
@@ -297,12 +348,22 @@ def run_gui(transport: ObdTransport | None) -> int:
             )
 
         def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+            self.closing = True
+            self.pending_scan = None
             if self.worker is not None:
                 self.worker.cancel()
             self.stop_monitoring()
+            for thread in (self.thread, self.poll_thread):
+                if thread is not None and thread.isRunning():
+                    thread.quit()
+                    if not thread.wait(30_000):
+                        self.closing = False
+                        self.status.setText("Waiting for the active adapter operation to finish…")
+                        event.ignore()
+                        return
             super().closeEvent(event)
 
-    app = QApplication([])
+    app = QApplication.instance() or QApplication([])
     window = MainWindow()
     window.show()
     return app.exec()

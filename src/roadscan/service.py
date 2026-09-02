@@ -2,16 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from roadscan.errors import RoadScanError, ScanCancelledError
-from roadscan.models import ScanResult
+from roadscan.errors import ProtocolError, RoadScanError, ScanCancelledError
+from roadscan.models import ReadinessStatus, ScanResult
 from roadscan.protocol import (
     PID_LABELS,
     decode_dtcs,
     decode_live_value,
     decode_readiness_status,
     decode_supported_pids,
-    decode_vin,
-    require_response,
+    decode_vin_responses,
+    positive_responses,
 )
 from roadscan.safety import ReadOnlyPolicy
 from roadscan.transports.base import ObdTransport
@@ -45,8 +45,15 @@ class DiagnosticService:
             self._check_cancelled(cancelled)
             self._progress(on_progress, "Reading readiness monitors")
             try:
-                response = require_response(self.request(b"\x01\x01"), 0x01)
-                result.readiness = decode_readiness_status(response)
+                responses = positive_responses(self.request(b"\x01\x01"), 0x01)
+                statuses = [
+                    decode_readiness_status(response)
+                    for response in responses
+                    if response[:2] == b"\x41\x01"
+                ]
+                if not statuses:
+                    raise ProtocolError("No Mode 01 monitor-status response")
+                result.readiness = self._merge_readiness(statuses)
             except ScanCancelledError:
                 raise
             except RoadScanError as error:
@@ -58,8 +65,15 @@ class DiagnosticService:
             if result.supported_pids and pid not in result.supported_pids:
                 continue
             try:
-                response = require_response(self.request(bytes((0x01, pid))), 0x01)
-                result.live_values.append(decode_live_value(pid, response))
+                responses = positive_responses(self.request(bytes((0x01, pid))), 0x01)
+                values = {
+                    decode_live_value(pid, response)
+                    for response in responses
+                    if response[:2] == bytes((0x41, pid))
+                }
+                if not values:
+                    raise ProtocolError(f"No Mode 01 response for PID 0x{pid:02X}")
+                result.live_values.extend(sorted(values, key=lambda value: str(value.value)))
             except ScanCancelledError:
                 raise
             except RoadScanError as error:
@@ -70,10 +84,8 @@ class DiagnosticService:
             self._progress(on_progress, f"Reading {status} trouble codes")
             try:
                 responses = self.request(bytes((service,)))
-                if responses:
-                    result.trouble_codes.extend(
-                        decode_dtcs(require_response(responses, service), status)
-                    )
+                for response in positive_responses(responses, service):
+                    result.trouble_codes.extend(decode_dtcs(response, status))
             except ScanCancelledError:
                 raise
             except RoadScanError as error:
@@ -82,7 +94,8 @@ class DiagnosticService:
         try:
             self._check_cancelled(cancelled)
             self._progress(on_progress, "Reading vehicle identification number")
-            result.vin = decode_vin(require_response(self.request(b"\x09\x02"), 0x09))
+            responses = positive_responses(self.request(b"\x09\x02"), 0x09)
+            result.vin = decode_vin_responses(responses)
         except ScanCancelledError:
             raise
         except RoadScanError as error:
@@ -93,6 +106,19 @@ class DiagnosticService:
     def _progress(callback: Callable[[str], None] | None, message: str) -> None:
         if callback is not None:
             callback(message)
+
+    @staticmethod
+    def _merge_readiness(statuses: list[ReadinessStatus]) -> ReadinessStatus:
+        ignition_types = {status.ignition_type for status in statuses}
+        incomplete = tuple(
+            dict.fromkeys(monitor for status in statuses for monitor in status.incomplete_monitors)
+        )
+        return ReadinessStatus(
+            mil_on=any(status.mil_on for status in statuses),
+            stored_dtc_count=max(status.stored_dtc_count for status in statuses),
+            ignition_type=ignition_types.pop() if len(ignition_types) == 1 else "mixed",
+            incomplete_monitors=incomplete,
+        )
 
     @staticmethod
     def _check_cancelled(callback: Callable[[], bool] | None) -> None:
@@ -106,8 +132,15 @@ class DiagnosticService:
         base_pid = 0x00
         while True:
             self._check_cancelled(cancelled)
-            response = require_response(self.request(bytes((0x01, base_pid))), 0x01)
-            advertised = decode_supported_pids(response, base_pid)
+            responses = positive_responses(self.request(bytes((0x01, base_pid))), 0x01)
+            matching = [
+                response for response in responses if response[:2] == bytes((0x41, base_pid))
+            ]
+            if not matching:
+                raise ProtocolError(f"No supported-PID response for range 0x{base_pid:02X}")
+            advertised = set().union(
+                *(decode_supported_pids(response, base_pid) for response in matching)
+            )
             result.supported_pids.update(advertised)
             next_base = base_pid + 0x20
             if next_base not in advertised or next_base > 0xE0:

@@ -7,6 +7,7 @@ from roadscan.protocol import (
     decode_readiness_status,
     decode_supported_pids,
     decode_vin,
+    decode_vin_responses,
     require_response,
 )
 
@@ -56,8 +57,26 @@ def test_negative_response_is_reported() -> None:
 
 
 def test_decodes_readiness_status() -> None:
-    status = decode_readiness_status(bytes.fromhex("410181042020"))
+    status = decode_readiness_status(bytes.fromhex("410181050500"))
     assert status.mil_on
     assert status.stored_dtc_count == 1
     assert status.ignition_type == "spark"
-    assert status.incomplete_monitors == ("Components",)
+    assert status.incomplete_monitors == ("Misfire", "Components")
+
+
+def test_decodes_fragmented_vin() -> None:
+    assert (
+        decode_vin_responses(
+            [
+                bytes.fromhex("490201314847434D"),
+                bytes.fromhex("4902023832363333"),
+                bytes.fromhex("49020341303034333532"),
+            ]
+        )
+        == "1HGCM82633A004352"
+    )
+
+
+def test_vin_must_be_complete_and_valid() -> None:
+    with pytest.raises(ProtocolError):
+        decode_vin(bytes.fromhex("490201314847"))

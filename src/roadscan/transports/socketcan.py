@@ -27,7 +27,7 @@ class SocketCanTransport(ObdTransport):
         request_id: int = 0x7DF,
         response_ids: Collection[int] | None = None,
         flow_control_ids: Mapping[int, int] | None = None,
-        pad_to_eight: bool = False,
+        pad_to_eight: bool = True,
         response_window_seconds: float = 0.05,
     ) -> None:
         self.channel = channel
@@ -78,8 +78,15 @@ class SocketCanTransport(ObdTransport):
 
     def close(self) -> None:
         if self._bus is not None:
-            self._bus.shutdown()
+            bus = self._bus
             self._bus = None
+            self._can = None
+            try:
+                bus.shutdown()
+            except Exception as error:
+                raise TransportError(
+                    f"Could not close SocketCAN interface {self.channel}: {error}"
+                ) from error
         self._can = None
 
     def request(self, payload: bytes, timeout_seconds: float = 2.0) -> list[bytes]:
@@ -90,20 +97,25 @@ class SocketCanTransport(ObdTransport):
         if timeout_seconds <= 0:
             raise ValueError("Timeout must be positive")
 
+        self._drain_receive_queue()
         self._send_frame(self.request_id, bytes((len(payload),)) + payload)
         deadline = monotonic() + timeout_seconds
+        collection_deadline: float | None = None
         completed: list[bytes] = []
         assemblies: dict[int, tuple[int, int, bytearray]] = {}
-        last_response_at: float | None = None
 
         while True:
             now = monotonic()
-            remaining = deadline - now
+            active_deadline = (
+                min(deadline, collection_deadline) if collection_deadline is not None else deadline
+            )
+            remaining = active_deadline - now
             if remaining <= 0:
                 break
-            if last_response_at is not None:
-                remaining = min(remaining, self.response_window_seconds)
-            message = self._bus.recv(remaining)
+            try:
+                message = self._bus.recv(remaining)
+            except Exception as error:
+                raise TransportError(f"Could not receive from {self.channel}: {error}") from error
             if message is None:
                 break
             if message.is_error_frame or message.is_remote_frame:
@@ -112,14 +124,33 @@ class SocketCanTransport(ObdTransport):
                 continue
 
             result = self._consume_frame(message.arbitration_id, bytes(message.data), assemblies)
-            if result is not None:
+            if result is not None and self._matches_request(result, payload):
                 completed.append(result)
-                last_response_at = monotonic()
+                collection_deadline = monotonic() + self.response_window_seconds
 
         if assemblies:
             pending = ", ".join(f"0x{identifier:03X}" for identifier in assemblies)
             raise TransportError(f"Incomplete ISO-TP response from {pending}")
         return completed
+
+    def _drain_receive_queue(self) -> None:
+        assert self._bus is not None
+        try:
+            for _ in range(256):
+                if self._bus.recv(0) is None:
+                    break
+        except Exception as error:
+            raise TransportError(
+                f"Could not clear stale frames from {self.channel}: {error}"
+            ) from error
+
+    @staticmethod
+    def _matches_request(response: bytes, request: bytes) -> bool:
+        if len(response) >= 3 and response[:2] == bytes((0x7F, request[0])):
+            return True
+        if not response or response[0] != request[0] + 0x40:
+            return False
+        return len(request) == 1 or len(response) > 1 and response[1] == request[1]
 
     def _consume_frame(
         self,
@@ -142,9 +173,10 @@ class SocketCanTransport(ObdTransport):
             if expected_length <= 7:
                 raise TransportError(f"Invalid ISO-TP first-frame length from 0x{response_id:03X}")
             assemblies[response_id] = (expected_length, 1, bytearray(data[2:]))
-            self._send_frame(
-                self.flow_control_ids.get(response_id, response_id - 8), b"\x30\x00\x00"
-            )
+            flow_control_id = self.flow_control_ids.get(response_id, response_id - 8)
+            if not 0 <= flow_control_id <= 0x7FF:
+                raise TransportError(f"No flow-control CAN ID configured for 0x{response_id:03X}")
+            self._send_frame(flow_control_id, b"\x30\x00\x00")
             return None
         if frame_type == 0x2:
             try:

@@ -1,6 +1,7 @@
 from roadscan.adapters import AdapterCandidate
 from roadscan.demo import demo_transport
 from roadscan.errors import SafetyError, ScanCancelledError
+from roadscan.models import ScanResult
 from roadscan.safety import ReadOnlyPolicy
 from roadscan.service import DiagnosticService
 from roadscan.transports.replay import ReplayTransport
@@ -71,3 +72,32 @@ def test_scan_cancellation_during_discovery_propagates() -> None:
             pass
         else:
             raise AssertionError("Cancellation during discovery must not become a warning")
+
+
+def test_scan_collects_dtcs_from_multiple_ecus() -> None:
+    transport = demo_transport()
+    transport._responses[b"\x03"] = [bytes.fromhex("430133"), bytes.fromhex("430300")]
+    with transport:
+        result = DiagnosticService(transport).scan()
+    assert [dtc.code for dtc in result.trouble_codes] == ["P0133", "P0300"]
+
+
+def test_supported_pids_are_unioned_across_ecus() -> None:
+    transport = ReplayTransport(
+        {b"\x01\x00": [bytes.fromhex("410080000000"), bytes.fromhex("410040000000")]}
+    )
+    result = ScanResult()
+    with transport:
+        DiagnosticService(transport)._read_supported_pids(result, None)
+    assert result.supported_pids == {1, 2}
+
+
+def test_distinct_live_values_from_multiple_ecus_are_preserved() -> None:
+    transport = demo_transport()
+    transport._responses[b"\x01\x0c"] = [
+        bytes.fromhex("410C1AF8"),
+        bytes.fromhex("410C1B00"),
+    ]
+    with transport:
+        result = DiagnosticService(transport).scan()
+    assert [value.value for value in result.live_values if value.key == "rpm"] == [1726.0, 1728.0]

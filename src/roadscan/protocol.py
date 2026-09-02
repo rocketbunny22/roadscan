@@ -38,6 +38,15 @@ def require_response(responses: list[bytes], service: int) -> bytes:
     raise ProtocolError(f"No positive response for OBD service 0x{service:02X}")
 
 
+def positive_responses(responses: list[bytes], service: int) -> list[bytes]:
+    """Return every positive ECU response, preserving responder order."""
+    expected = service + 0x40
+    positive = [response for response in responses if response and response[0] == expected]
+    if not positive:
+        require_response(responses, service)
+    return positive
+
+
 def decode_supported_pids(response: bytes, base_pid: int = 0x00) -> set[int]:
     """Decode one Mode 01 supported-PID bitmap.
 
@@ -111,18 +120,38 @@ def decode_readiness_status(response: bytes) -> ReadinessStatus:
         raise ProtocolError("Invalid Mode 01 monitor-status response")
     a, b, c, d = response[2:6]
     ignition_type = "compression" if b & 0x08 else "spark"
-    # C advertises monitor support and D reports the corresponding incomplete tests.
-    monitors = (
-        ("Misfire", 0x80),
-        ("Fuel system", 0x40),
-        ("Components", 0x20),
-        ("Catalyst", 0x10),
-        ("Heated catalyst", 0x08),
-        ("Evaporative system", 0x04),
-        ("Secondary air system", 0x02),
-        ("A/C refrigerant", 0x01),
+    common = (
+        ("Misfire", 0x01),
+        ("Fuel system", 0x02),
+        ("Components", 0x04),
     )
-    incomplete = [name for name, bit in monitors if c & bit and d & bit]
+    spark_primary = (
+        ("Catalyst", 0x10),
+        ("Heated catalyst", 0x20),
+        ("Evaporative system", 0x40),
+        ("Secondary air system", 0x80),
+    )
+    spark_secondary = (
+        ("A/C refrigerant", 0x01),
+        ("Oxygen sensor", 0x02),
+        ("Oxygen-sensor heater", 0x04),
+        ("EGR/VVT", 0x08),
+    )
+    compression_primary = (
+        ("NMHC catalyst", 0x10),
+        ("NOx/SCR", 0x20),
+        ("Boost pressure", 0x80),
+    )
+    compression_secondary = (
+        ("Exhaust-gas sensor", 0x01),
+        ("PM filter", 0x02),
+        ("EGR/VVT", 0x04),
+    )
+    incomplete = [name for name, bit in common if b & bit and c & bit]
+    primary = compression_primary if ignition_type == "compression" else spark_primary
+    secondary = compression_secondary if ignition_type == "compression" else spark_secondary
+    incomplete.extend(name for name, bit in primary if b & bit and c & bit)
+    incomplete.extend(name for name, bit in secondary if d & bit and d & (bit << 4))
     return ReadinessStatus(
         mil_on=bool(a & 0x80),
         stored_dtc_count=a & 0x7F,
@@ -150,7 +179,31 @@ def decode_dtcs(response: bytes, status: str) -> list[DiagnosticTroubleCode]:
 def decode_vin(response: bytes) -> str:
     if len(response) < 3 or response[:2] != b"\x49\x02":
         raise ProtocolError("Invalid Mode 09 VIN response")
-    vin = response[3:].decode("ascii", errors="ignore").strip()
-    if not vin:
-        raise ProtocolError("Vehicle did not return a VIN")
+    vin = response[3:].decode("ascii", errors="ignore").strip(" \x00")
+    if len(vin) != 17 or any(character in "IOQ" or not character.isalnum() for character in vin):
+        raise ProtocolError("Vehicle returned an invalid VIN")
     return vin
+
+
+def decode_vin_responses(responses: list[bytes]) -> str:
+    """Decode either one reassembled VIN reply or numbered response fragments."""
+    candidates = [response for response in responses if response[:2] == b"\x49\x02"]
+    complete_error: ProtocolError | None = None
+    for response in candidates:
+        if len(response) >= 20:
+            try:
+                return decode_vin(response)
+            except ProtocolError as error:
+                complete_error = error
+    fragments = sorted(
+        (response for response in candidates if len(response) < 20),
+        key=lambda response: response[2] if len(response) > 2 else 0,
+    )
+    if not fragments and complete_error is not None:
+        raise complete_error
+    if not fragments or any(len(response) < 4 for response in fragments):
+        raise ProtocolError("Vehicle did not return a VIN")
+    sequence = [response[2] for response in fragments]
+    if sequence != list(range(1, len(fragments) + 1)):
+        raise ProtocolError("Vehicle returned incomplete VIN fragments")
+    return decode_vin(b"\x49\x02\x01" + b"".join(response[3:] for response in fragments))
