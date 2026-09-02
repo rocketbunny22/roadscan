@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from roadscan.errors import ProtocolError
 from roadscan.dtc_catalog import describe_dtc
+from roadscan.errors import ProtocolError
 from roadscan.models import DiagnosticTroubleCode, LiveValue
-
 
 PID_LABELS = {
     0x04: ("engine_load", "Calculated engine load", "%"),
@@ -20,22 +19,54 @@ PID_LABELS = {
 
 
 def require_response(responses: list[bytes], service: int) -> bytes:
+    """Return a positive response or surface the ECU's negative response."""
     expected = service + 0x40
     for response in responses:
         if response and response[0] == expected:
             return response
+    for response in responses:
+        if len(response) >= 3 and response[:2] == bytes((0x7F, service)):
+            raise ProtocolError(
+                f"OBD service 0x{service:02X} was rejected with NRC 0x{response[2]:02X}"
+            )
     raise ProtocolError(f"No positive response for OBD service 0x{service:02X}")
 
 
-def decode_supported_pids(response: bytes) -> set[int]:
-    if len(response) < 6 or response[:2] != b"\x41\x00":
+def decode_supported_pids(response: bytes, base_pid: int = 0x00) -> set[int]:
+    """Decode one Mode 01 supported-PID bitmap.
+
+    ``base_pid`` is one of 00, 20, 40, and so on.  Its bitmap advertises the
+    following 32 PIDs, including the next bitmap PID when more ranges exist.
+    """
+    if not 0 <= base_pid <= 0xE0 or base_pid % 0x20:
+        raise ValueError("Supported-PID base must be a 0x20-aligned byte")
+    if len(response) != 6 or response[:2] != bytes((0x41, base_pid)):
         raise ProtocolError("Invalid Mode 01 supported-PID response")
     bitmap = int.from_bytes(response[2:6], "big")
-    return {pid for pid in range(1, 33) if bitmap & (1 << (32 - pid))}
+    return {base_pid + offset for offset in range(1, 33) if bitmap & (1 << (32 - offset))}
 
 
 def decode_live_value(pid: int, response: bytes) -> LiveValue:
-    if len(response) < 3 or response[0] != 0x41 or response[1] != pid:
+    required_lengths = {
+        0x04: 1,
+        0x05: 1,
+        0x0B: 1,
+        0x0C: 2,
+        0x0D: 1,
+        0x0F: 1,
+        0x10: 2,
+        0x11: 1,
+        0x2F: 1,
+        0x42: 2,
+    }
+    if pid not in PID_LABELS:
+        raise ProtocolError(f"No decoder is registered for PID 0x{pid:02X}")
+    if (
+        len(response) < 2
+        or response[0] != 0x41
+        or response[1] != pid
+        or len(response[2:]) < required_lengths[pid]
+    ):
         raise ProtocolError(f"Invalid Mode 01 response for PID 0x{pid:02X}")
     data = response[2:]
     if pid in (0x04, 0x11, 0x2F):
@@ -50,8 +81,6 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
         value = ((data[0] << 8) + data[1]) / 100
     elif pid == 0x42:
         value = ((data[0] << 8) + data[1]) / 1000
-    else:
-        raise ProtocolError(f"No decoder is registered for PID 0x{pid:02X}")
     key, label, unit = PID_LABELS[pid]
     return LiveValue(key, label, value, unit)
 
@@ -59,6 +88,8 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
 def decode_dtcs(response: bytes, status: str) -> list[DiagnosticTroubleCode]:
     if not response or response[0] not in (0x43, 0x47, 0x4A):
         raise ProtocolError("Invalid diagnostic trouble code response")
+    if (len(response) - 1) % 2:
+        raise ProtocolError("Diagnostic trouble code response has an incomplete code")
     result = []
     for index in range(1, len(response) - 1, 2):
         first, second = response[index], response[index + 1]

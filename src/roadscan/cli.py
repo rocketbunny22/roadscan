@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sqlite3
 import sys
+from pathlib import Path
 
 from roadscan.demo import demo_transport
 from roadscan.service import DiagnosticService
@@ -44,7 +44,14 @@ def main() -> int:
     if args.command == "scan":
         return _run_scan(Elm327Transport(args.serial_port))
     from roadscan.ui import run_gui
-    transport = demo_transport() if args.demo else Elm327Transport(args.serial_port) if args.serial_port else None
+
+    transport = (
+        demo_transport()
+        if args.demo
+        else Elm327Transport(args.serial_port)
+        if args.serial_port
+        else None
+    )
     return run_gui(transport)
 
 

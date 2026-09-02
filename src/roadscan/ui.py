@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from roadscan.adapters import AdapterCandidate, discover_serial_adapters
+from roadscan.errors import RoadScanError
 from roadscan.service import DiagnosticService
 from roadscan.transports.base import ObdTransport
 from roadscan.transports.elm327 import Elm327Transport
@@ -64,12 +65,20 @@ def run_gui(transport: ObdTransport | None) -> int:
             self.adapter_picker.setEnabled(found > 0)
             self.scan_button.setEnabled(found > 0)
             if found == 0:
-                self.adapter_status.setText("No USB serial adapters found. Connect one, then select Refresh adapters.")
-                self.output.setPlainText("RoadScan searches USB serial devices at startup. An ELM327-compatible adapter is required.")
+                self.adapter_status.setText(
+                    "No USB serial adapters found. Connect one, then select Refresh adapters."
+                )
+                self.output.setPlainText(
+                    "RoadScan searches USB serial devices at startup. An ELM327-compatible adapter is required."
+                )
             elif found == 1:
-                self.adapter_status.setText("One USB serial adapter found and selected. RoadScan will verify it when scanning.")
+                self.adapter_status.setText(
+                    "One USB serial adapter found and selected. RoadScan will verify it when scanning."
+                )
             else:
-                self.adapter_status.setText(f"{found} USB serial adapters found. Select the OBD adapter to continue.")
+                self.adapter_status.setText(
+                    f"{found} USB serial adapters found. Select the OBD adapter to continue."
+                )
 
         def scan(self) -> None:
             active_transport = self.transport
@@ -82,8 +91,16 @@ def run_gui(transport: ObdTransport | None) -> int:
             try:
                 with active_transport:
                     result = DiagnosticService(active_transport).scan()
-                lines = [f"Adapter: {result.adapter_name}", f"VIN: {result.vin or 'Unavailable'}", "", "Live data:"]
-                lines.extend(f"• {value.label}: {value.value} {value.unit or ''}" for value in result.live_values)
+                lines = [
+                    f"Adapter: {result.adapter_name}",
+                    f"VIN: {result.vin or 'Unavailable'}",
+                    "",
+                    "Live data:",
+                ]
+                lines.extend(
+                    f"• {value.label}: {value.value} {value.unit or ''}"
+                    for value in result.live_values
+                )
                 lines.append("\nTrouble codes:")
                 lines.extend(
                     f"• {dtc.code} ({dtc.status}): {dtc.description}"
@@ -93,7 +110,7 @@ def run_gui(transport: ObdTransport | None) -> int:
                     lines.append("\nWarnings:")
                     lines.extend(f"• {warning}" for warning in result.warnings)
                 self.output.setPlainText("\n".join(lines))
-            except Exception as error:
+            except RoadScanError as error:
                 self.output.setPlainText(f"Scan failed: {error}")
 
     app = QApplication([])

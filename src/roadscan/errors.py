@@ -12,4 +12,3 @@ class ProtocolError(RoadScanError):
 
 class SafetyError(RoadScanError):
     """Operation is not allowed by the active safety policy."""
-

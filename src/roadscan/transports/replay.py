@@ -26,4 +26,3 @@ class ReplayTransport(ObdTransport):
             return self._responses[payload]
         except KeyError as error:
             raise TransportError(f"No recorded response for {payload.hex().upper()}") from error
-

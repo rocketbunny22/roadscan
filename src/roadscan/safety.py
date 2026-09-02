@@ -12,7 +12,4 @@ class ReadOnlyPolicy:
         if not request:
             raise SafetyError("Empty diagnostic request is not permitted")
         if request[0] not in self.allowed_services:
-            raise SafetyError(
-                f"OBD service 0x{request[0]:02X} is disabled in read-only mode"
-            )
-
+            raise SafetyError(f"OBD service 0x{request[0]:02X} is disabled in read-only mode")

@@ -31,5 +31,7 @@ def discover_serial_adapters() -> list[AdapterCandidate]:
         details = " — ".join(part for part in (description, manufacturer, product) if part)
         label = f"{port.device} — {details or 'USB serial device'}"
         candidates.append(AdapterCandidate(port.device, label))
-    return sorted({candidate.device: candidate for candidate in candidates}.values(), key=lambda item: item.device)
-
+    return sorted(
+        {candidate.device: candidate for candidate in candidates}.values(),
+        key=lambda item: item.device,
+    )

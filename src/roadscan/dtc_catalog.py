@@ -67,4 +67,3 @@ def describe_dtc(code: str) -> str:
     if len(code) >= 2 and code[1] in {"1", "3"}:
         return f"Manufacturer-specific {system} fault; consult the vehicle service information"
     return f"Generic {system} fault; a detailed description is not yet in the RoadScan catalog"
-

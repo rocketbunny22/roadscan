@@ -1,7 +1,13 @@
 import pytest
 
 from roadscan.errors import ProtocolError
-from roadscan.protocol import decode_dtcs, decode_live_value, decode_supported_pids, decode_vin
+from roadscan.protocol import (
+    decode_dtcs,
+    decode_live_value,
+    decode_supported_pids,
+    decode_vin,
+    require_response,
+)
 
 
 def test_decodes_common_values() -> None:
@@ -15,13 +21,31 @@ def test_decodes_supported_pid_bitmap() -> None:
     assert {0x04, 0x05, 0x0C, 0x0D}.issubset(decode_supported_pids(bytes.fromhex("410018183200")))
 
 
+def test_decodes_later_supported_pid_bitmap() -> None:
+    assert decode_supported_pids(bytes.fromhex("412000000001"), 0x20) == {0x40}
+
+
 def test_decodes_dtcs_and_vin() -> None:
     dtc = decode_dtcs(bytes.fromhex("4301330000"), "stored")[0]
     assert dtc.code == "P0133"
     assert dtc.description == "Oxygen sensor circuit slow response (Bank 1, Sensor 1)"
-    assert decode_vin(bytes.fromhex("490201314847434D383236333341303034333532")) == "1HGCM82633A004352"
+    assert (
+        decode_vin(bytes.fromhex("490201314847434D383236333341303034333532")) == "1HGCM82633A004352"
+    )
 
 
 def test_invalid_response_is_rejected() -> None:
     with pytest.raises(ProtocolError):
         decode_live_value(0x0C, bytes.fromhex("410D3C"))
+
+
+def test_truncated_live_value_and_dtc_are_rejected() -> None:
+    with pytest.raises(ProtocolError):
+        decode_live_value(0x0C, bytes.fromhex("410C1A"))
+    with pytest.raises(ProtocolError):
+        decode_dtcs(bytes.fromhex("4301"), "stored")
+
+
+def test_negative_response_is_reported() -> None:
+    with pytest.raises(ProtocolError, match="NRC 0x12"):
+        require_response([bytes.fromhex("7F0112")], 0x01)
