@@ -8,7 +8,7 @@ arbitrary CAN transmission.
 ## What is included
 
 - A hardware-independent transport interface
-- USB serial adapter discovery when the desktop app starts
+- Verified USB OBD adapter discovery when the desktop app starts
 - ELM327-compatible serial transport for USB adapters
 - SocketCAN transport with standard 11-bit CAN and ISO-TP reassembly
 - Recorded-response transport for repeatable development and demos

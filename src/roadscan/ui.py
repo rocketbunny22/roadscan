@@ -169,9 +169,9 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.picker.setEnabled(bool(self.candidates))
             self.scan_button.setEnabled(bool(self.candidates))
             self.status.setText(
-                "No USB serial adapters found. Connect one, then select Refresh adapters."
+                "No compatible USB OBD adapter found. Connect one, then select Refresh adapters."
                 if not self.candidates
-                else f"{len(self.candidates)} USB serial adapter(s) found."
+                else f"{len(self.candidates)} compatible USB OBD adapter(s) found."
             )
 
         def selected_transport(self) -> ObdTransport | None:
