@@ -10,15 +10,16 @@ arbitrary CAN transmission.
 - A hardware-independent transport interface
 - USB serial adapter discovery when the desktop app starts
 - ELM327-compatible serial transport for USB adapters
+- SocketCAN transport with standard 11-bit CAN and ISO-TP reassembly
 - Recorded-response transport for repeatable development and demos
 - Generic OBD-II modes 01, 03, 07, 09, and 0A
 - Supported-PID handling, common live values, VINs, and DTC descriptions
 - Local SQLite scan history
 - A basic PySide6 desktop dashboard and a CLI
 
-SocketCAN is deliberately kept behind the transport interface; it can be added without
-changing diagnostic or UI code. This first framework prioritizes broad generic OBD-II
-coverage, including ELM-compatible adapters.
+SocketCAN and ELM327 both run through the same read-only diagnostic service. SocketCAN
+currently supports standard 11-bit OBD identifiers (functional requests at `0x7DF`,
+responses `0x7E8`–`0x7EF`) and ISO-TP single- and multi-frame responses.
 
 ## Install and run
 
@@ -42,6 +43,16 @@ roadscan scan --serial-port /dev/ttyUSB0
 The adapter must be connected with the vehicle safely parked. USB serial access should
 be granted through a normal `dialout`-style group or a narrowly scoped udev rule; do
 not run the application as root.
+
+For a SocketCAN interface that is already configured by the system or adapter driver:
+
+```bash
+roadscan scan --can-channel can0
+```
+
+RoadScan does not configure CAN interfaces or transmit arbitrary CAN frames. Its only
+SocketCAN transmissions are allowlisted OBD requests and the ISO-TP flow-control frame
+needed to receive a multi-frame response.
 
 ## Safety model
 

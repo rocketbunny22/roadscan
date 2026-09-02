@@ -10,14 +10,17 @@ from roadscan.demo import demo_transport
 from roadscan.service import DiagnosticService
 from roadscan.storage import ScanHistory
 from roadscan.transports.elm327 import Elm327Transport
+from roadscan.transports.socketcan import SocketCanTransport
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="roadscan", description="Safe, read-only OBD-II scanner")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("demo", help="Run a recorded diagnostic session")
-    scan = commands.add_parser("scan", help="Scan through an ELM327-compatible serial adapter")
-    scan.add_argument("--serial-port", required=True)
+    scan = commands.add_parser("scan", help="Scan through an ELM327 adapter or SocketCAN interface")
+    transport = scan.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--serial-port", help="ELM327-compatible serial device")
+    transport.add_argument("--can-channel", help="SocketCAN interface, for example can0")
     gui = commands.add_parser("gui", help="Launch the desktop dashboard")
     gui.add_argument("--demo", action="store_true", help="Use the recorded session")
     gui.add_argument("--serial-port")
@@ -42,7 +45,12 @@ def main() -> int:
     if args.command == "demo":
         return _run_scan(demo_transport())
     if args.command == "scan":
-        return _run_scan(Elm327Transport(args.serial_port))
+        transport = (
+            Elm327Transport(args.serial_port)
+            if args.serial_port
+            else SocketCanTransport(args.can_channel)
+        )
+        return _run_scan(transport)
     from roadscan.ui import run_gui
 
     transport = (
