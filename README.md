@@ -8,6 +8,7 @@ arbitrary CAN transmission.
 ## What is included
 
 - A hardware-independent transport interface
+- USB serial adapter discovery when the desktop app starts
 - ELM327-compatible serial transport for USB adapters
 - Recorded-response transport for repeatable development and demos
 - Generic OBD-II modes 01, 03, 07, 09, and 0A
