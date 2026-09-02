@@ -15,6 +15,7 @@ _SUPPORTED_IDENTIFIERS = re.compile(
 class AdapterCandidate:
     device: str
     label: str
+    baudrate: int = 38400
 
 
 def identify_serial_adapter(
@@ -69,9 +70,29 @@ def discover_serial_adapters() -> list[AdapterCandidate]:
 
     candidates: list[AdapterCandidate] = []
     for port in list_ports.comports():
-        identifier = identify_serial_adapter(port.device)
-        if identifier is not None:
-            candidates.append(AdapterCandidate(port.device, f"{port.device} — {identifier}"))
+        # pyserial also reports built-in UARTs such as ttyS0..ttyS31. A VID is
+        # present for USB devices and keeps those unrelated interfaces out of
+        # both the probe cycle and the GUI.
+        if port.vid is None:
+            continue
+        metadata = " ".join(
+            str(value or "")
+            for value in (port.description, port.manufacturer, port.product, port.hwid)
+        ).upper()
+        # OBDLink USB adapters default to 115200; most generic ELM327 adapters
+        # default to 38400. Try fallbacks because clone firmware varies.
+        baudrates = (115200, 38400, 9600) if "OBDLINK" in metadata else (38400, 115200, 9600)
+        for baudrate in baudrates:
+            identifier = identify_serial_adapter(port.device, baudrate)
+            if identifier is not None:
+                candidates.append(
+                    AdapterCandidate(
+                        port.device,
+                        f"{port.device} — {identifier}",
+                        baudrate,
+                    )
+                )
+                break
     return sorted(
         {candidate.device: candidate for candidate in candidates}.values(),
         key=lambda item: item.device,

@@ -165,7 +165,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 return
             self.candidates = discover_serial_adapters()
             for candidate in self.candidates:
-                self.picker.addItem(candidate.label, candidate.device)
+                self.picker.addItem(candidate.label, candidate)
             self.picker.setEnabled(bool(self.candidates))
             self.scan_button.setEnabled(bool(self.candidates))
             self.status.setText(
@@ -177,8 +177,12 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
         def selected_transport(self) -> ObdTransport | None:
             if self.transport is not None:
                 return self.transport
-            device = self.picker.currentData()
-            return Elm327Transport(device) if device else None
+            candidate = self.picker.currentData()
+            return (
+                Elm327Transport(candidate.device, candidate.baudrate)
+                if isinstance(candidate, AdapterCandidate)
+                else None
+            )
 
         def scan(self) -> None:
             if self.worker is not None:
