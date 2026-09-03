@@ -11,11 +11,14 @@ class Elm327Transport(ObdTransport):
     """ELM327-compatible serial transport. Sends only OBD requests from callers."""
 
     name = "ELM327 serial adapter"
+    protocol_search_timeout_seconds = 15.0
+    recovery_timeout_seconds = 2.0
 
     def __init__(self, port: str, baudrate: int = 38400) -> None:
         self.port = port
         self.baudrate = baudrate
         self._serial = None
+        self._protocol_ready = False
 
     def connect(self) -> None:
         try:
@@ -23,6 +26,7 @@ class Elm327Transport(ObdTransport):
         except ImportError as error:
             raise TransportError("pyserial is required for a USB serial adapter") from error
         try:
+            self._protocol_ready = False
             self._serial = serial.Serial(self.port, self.baudrate, timeout=0.2)
             # Preserve line endings: they delimit replies from separate ECUs.
             for command in ("ATZ", "ATE0", "ATL1", "ATS0", "ATH0", "ATSP0"):
@@ -37,13 +41,25 @@ class Elm327Transport(ObdTransport):
             raise TransportError(f"Unable to initialize {self.port}: {error}") from error
 
     def close(self) -> None:
+        self._protocol_ready = False
         if self._serial is not None:
             self._serial.close()
             self._serial = None
 
     def request(self, payload: bytes, timeout_seconds: float = 2.0) -> list[bytes]:
-        raw = self._command(payload.hex().upper(), timeout_seconds)
-        return self._parse_obd_response(raw)
+        if timeout_seconds <= 0:
+            raise ValueError("Timeout must be positive")
+        # ATSP0 defers automatic protocol detection until the first OBD request.
+        # That search legitimately takes longer than an established connection.
+        effective_timeout = (
+            timeout_seconds
+            if self._protocol_ready
+            else max(timeout_seconds, self.protocol_search_timeout_seconds)
+        )
+        raw = self._command(payload.hex().upper(), effective_timeout)
+        responses = self._parse_obd_response(raw)
+        self._protocol_ready = True
+        return responses
 
     @staticmethod
     def _parse_obd_response(raw: str) -> list[bytes]:
@@ -116,4 +132,24 @@ class Elm327Transport(ObdTransport):
             data.extend(chunk)
             if b">" in data:
                 return data.decode("ascii", errors="replace").replace(">", "")
+        if not self._interrupt_and_resynchronize():
+            self.close()
+            raise TransportError(
+                f"Adapter timed out while processing {command} and could not resynchronize"
+            )
         raise TransportError(f"Adapter timed out while processing {command}")
+
+    def _interrupt_and_resynchronize(self) -> bool:
+        """Stop a timed-out ELM command and consume its prompt before another request."""
+        if self._serial is None:
+            return False
+        try:
+            self._serial.write(b"\x03")
+            self._serial.flush()
+            deadline = monotonic() + self.recovery_timeout_seconds
+            while monotonic() < deadline:
+                if b">" in self._serial.read(128):
+                    return True
+        except Exception:  # noqa: BLE001 - recovery must preserve the original timeout
+            return False
+        return False

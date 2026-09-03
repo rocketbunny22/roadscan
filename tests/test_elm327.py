@@ -2,6 +2,7 @@ import pytest
 import serial
 
 from roadscan.errors import TransportError
+from roadscan.transports import elm327 as elm327_module
 from roadscan.transports.elm327 import Elm327Transport
 
 
@@ -38,6 +39,60 @@ def test_request_returns_each_ecu_response(monkeypatch: pytest.MonkeyPatch) -> N
         bytes.fromhex("410C1AF8"),
         bytes.fromhex("410C1B00"),
     ]
+
+
+def test_first_request_allows_time_for_automatic_protocol_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = Elm327Transport("/dev/ttyUSB0")
+    timeouts: list[float] = []
+
+    def command(_: str, timeout_seconds: float) -> str:
+        timeouts.append(timeout_seconds)
+        return "41 0C 1A F8\r"
+
+    monkeypatch.setattr(transport, "_command", command)
+
+    transport.request(bytes.fromhex("010C"))
+    transport.request(bytes.fromhex("010C"))
+
+    assert timeouts == [transport.protocol_search_timeout_seconds, 2.0]
+
+
+def test_timeout_interrupts_and_drains_adapter_before_next_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeSerial:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+            self.response = bytearray()
+
+        def reset_input_buffer(self) -> None:
+            self.response.clear()
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+            if data == b"\x03":
+                self.response.extend(b"STOPPED\r>")
+
+        def flush(self) -> None:
+            pass
+
+        def read(self, size: int) -> bytes:
+            data = bytes(self.response[:size])
+            del self.response[:size]
+            return data
+
+    clock = iter((0.0, 1.0, 1.0, 1.0))
+    monkeypatch.setattr(elm327_module, "monotonic", lambda: next(clock))
+    transport = Elm327Transport("/dev/ttyUSB0")
+    fake = FakeSerial()
+    transport._serial = fake
+
+    with pytest.raises(TransportError, match="timed out while processing 0100"):
+        transport._command("0100", timeout_seconds=0.5)
+
+    assert fake.writes == [b"0100\r", b"\x03"]
 
 
 def test_connect_preserves_response_line_delimiters(monkeypatch: pytest.MonkeyPatch) -> None:
