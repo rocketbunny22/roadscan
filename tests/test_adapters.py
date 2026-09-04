@@ -40,7 +40,9 @@ def test_discovery_only_returns_devices_that_identify_as_obd_adapters(monkeypatc
     monkeypatch.setattr(adapters, "identify_serial_adapter", identify)
 
     assert adapters.discover_serial_adapters() == [
-        adapters.AdapterCandidate("/dev/ttyUSB0", "/dev/ttyUSB0 — ELM327 v1.5", 115200)
+        adapters.AdapterCandidate(
+            "/dev/ttyUSB0", "/dev/ttyUSB0 — ELM327 v1.5", 115200, "ELM327 v1.5"
+        )
     ]
     assert not any(device == "/dev/ttyS0" for device, _ in probes)
 

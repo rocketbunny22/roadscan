@@ -22,6 +22,19 @@ def test_decodes_common_values() -> None:
     assert decode_live_value(0x21, bytes.fromhex("4121000A")).value == 10
 
 
+def test_decodes_extended_scalar_values() -> None:
+    assert decode_live_value(0x03, bytes.fromhex("41030200")).value == "bank 1: closed loop"
+    assert decode_live_value(0x13, bytes.fromhex("411311")).value == "B1S1, B2S1"
+    assert decode_live_value(0x1C, bytes.fromhex("411C06")).value == "EOBD"
+    assert decode_live_value(0x1F, bytes.fromhex("411F003C")).value == 60
+    assert decode_live_value(0x30, bytes.fromhex("413005")).value == 5
+    assert decode_live_value(0x3C, bytes.fromhex("413C0294")).value == 26
+    assert decode_live_value(0x43, bytes.fromhex("414300FF")).value == 100.0
+    assert decode_live_value(0x44, bytes.fromhex("41448000")).value == 1.0
+    assert decode_live_value(0x53, bytes.fromhex("415307D0")).value == 10
+    assert decode_live_value(0x51, bytes.fromhex("415101")).value == "Gasoline"
+
+
 def test_decodes_supported_pid_bitmap() -> None:
     assert {0x04, 0x05, 0x0C, 0x0D}.issubset(decode_supported_pids(bytes.fromhex("410018183200")))
 
@@ -37,6 +50,11 @@ def test_decodes_dtcs_and_vin() -> None:
     assert (
         decode_vin(bytes.fromhex("490201314847434D383236333341303034333532")) == "1HGCM82633A004352"
     )
+
+
+def test_zero_byte_is_accepted_as_empty_dtc_padding() -> None:
+    assert decode_dtcs(bytes.fromhex("4300"), "stored") == []
+    assert [dtc.code for dtc in decode_dtcs(bytes.fromhex("43013300"), "stored")] == ["P0133"]
 
 
 def test_invalid_response_is_rejected() -> None:

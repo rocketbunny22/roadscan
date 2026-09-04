@@ -14,6 +14,7 @@ def demo_transport() -> ReplayTransport:
             b"\x01\x0f": [bytes.fromhex("410F 46")],
             b"\x01\x10": [bytes.fromhex("4110 01F4")],
             b"\x01\x11": [bytes.fromhex("4111 40")],
+            b"\x01\x13": [bytes.fromhex("4113 11")],
             b"\x01\x2f": [bytes.fromhex("412F C0")],
             b"\x01\x42": [bytes.fromhex("4142 3150")],
             b"\x03": [bytes.fromhex("43 01 33 00 00")],

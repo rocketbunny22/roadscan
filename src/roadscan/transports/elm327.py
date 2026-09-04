@@ -14,9 +14,14 @@ class Elm327Transport(ObdTransport):
     protocol_search_timeout_seconds = 15.0
     recovery_timeout_seconds = 2.0
 
-    def __init__(self, port: str, baudrate: int = 38400) -> None:
+    def __init__(
+        self, port: str, baudrate: int = 38400, adapter_identifier: str | None = None
+    ) -> None:
         self.port = port
         self.baudrate = baudrate
+        self.name = (
+            f"{adapter_identifier} serial adapter" if adapter_identifier else type(self).name
+        )
         self._serial = None
         self._protocol_ready = False
 
@@ -83,17 +88,35 @@ class Elm327Transport(ObdTransport):
         responses: list[bytes] = []
         indexed = bytearray()
         next_index: int | None = None
+        indexed_length: int | None = None
+
+        def finish_indexed_response() -> None:
+            nonlocal indexed_length, next_index
+            if not indexed:
+                return
+            if indexed_length is not None and len(indexed) != indexed_length:
+                raise TransportError(
+                    f"Indexed adapter response declared {indexed_length} bytes "
+                    f"but returned {len(indexed)}: {raw!r}"
+                )
+            responses.append(bytes(indexed))
+            indexed.clear()
+            indexed_length = None
+            next_index = None
+
         for line in cleaned.splitlines():
             stripped = line.strip()
             if not stripped or re.sub(r"\s+", "", stripped) == "NODATA":
+                continue
+            if re.fullmatch(r"[0-9A-F]{3}", stripped):
+                finish_indexed_response()
+                indexed_length = int(stripped, 16)
                 continue
             match = re.fullmatch(r"([0-9A-F]):\s*([0-9A-F\s]+)", stripped)
             if match:
                 index = int(match.group(1), 16)
                 if index == 0:
-                    if indexed:
-                        responses.append(bytes(indexed))
-                    indexed.clear()
+                    finish_indexed_response()
                     next_index = 0
                 if next_index is None or index != next_index:
                     raise TransportError(f"Out-of-order indexed adapter response: {raw!r}")
@@ -104,9 +127,9 @@ class Elm327Transport(ObdTransport):
                 next_index = (index + 1) & 0x0F
                 continue
             if indexed:
-                responses.append(bytes(indexed))
-                indexed.clear()
-                next_index = None
+                finish_indexed_response()
+            if indexed_length is not None:
+                raise TransportError(f"Missing indexed adapter response: {raw!r}")
             normalized = re.sub(r"\s+", "", stripped)
             if not normalized:
                 continue
@@ -115,8 +138,9 @@ class Elm327Transport(ObdTransport):
             if len(normalized) % 2:
                 raise TransportError(f"Malformed adapter response: {raw!r}")
             responses.append(bytes.fromhex(normalized))
-        if indexed:
-            responses.append(bytes(indexed))
+        finish_indexed_response()
+        if indexed_length is not None:
+            raise TransportError(f"Missing indexed adapter response: {raw!r}")
         return responses
 
     def _command(self, command: str, timeout_seconds: float) -> str:

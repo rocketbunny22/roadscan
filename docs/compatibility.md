@@ -14,7 +14,7 @@ Before calling an adapter supported, record:
 
 | Adapter / vehicle | Transport | Initialization | PID/DTC/VIN | ISO-TP | Result |
 |---|---|---|---|---|---|
-| Pending hardware capture | — | — | — | — | Not yet validated |
+| OBDLink EX / undisclosed CAN vehicle | ELM327 serial, 115200 baud | Pass | PID/readiness pass; DTC/VIN parser fixes pending rerun | 20-byte VIN captured | Partial |
 
 Only generic read-only services are in scope. Do not test with a running vehicle,
 and do not use RoadScan to clear codes, actuate devices, or transmit arbitrary CAN.

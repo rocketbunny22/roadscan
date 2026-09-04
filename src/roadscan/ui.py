@@ -179,7 +179,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 return self.transport
             candidate = self.picker.currentData()
             return (
-                Elm327Transport(candidate.device, candidate.baudrate)
+                Elm327Transport(candidate.device, candidate.baudrate, candidate.identifier)
                 if isinstance(candidate, AdapterCandidate)
                 else None
             )

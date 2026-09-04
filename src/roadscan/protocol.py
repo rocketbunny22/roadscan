@@ -5,6 +5,7 @@ from roadscan.errors import ProtocolError
 from roadscan.models import DiagnosticTroubleCode, LiveValue, ReadinessStatus
 
 PID_LABELS = {
+    0x03: ("fuel_system_status", "Fuel-system status", None),
     0x04: ("engine_load", "Calculated engine load", "%"),
     0x05: ("coolant_temp", "Coolant temperature", "°C"),
     0x06: ("short_term_fuel_trim", "Short-term fuel trim bank 1", "%"),
@@ -16,11 +17,58 @@ PID_LABELS = {
     0x0F: ("intake_temp", "Intake-air temperature", "°C"),
     0x10: ("maf", "Mass air flow", "g/s"),
     0x11: ("throttle", "Throttle position", "%"),
-    0x2F: ("fuel_level", "Fuel level", "%"),
+    0x13: ("oxygen_sensors", "Oxygen sensors present", None),
+    0x1C: ("obd_standard", "Supported OBD standard", None),
+    0x1F: ("engine_run_time", "Engine run time", "s"),
     0x21: ("distance_with_mil", "Distance with MIL on", "km"),
+    0x2E: ("evaporative_purge", "Commanded evaporative purge", "%"),
+    0x2F: ("fuel_level", "Fuel level", "%"),
+    0x30: ("warmups_since_clear", "Warm-ups since codes cleared", None),
     0x31: ("distance_since_clear", "Distance since diagnostic information cleared", "km"),
     0x33: ("barometric_pressure", "Barometric pressure", "kPa"),
+    0x3C: ("catalyst_temp_b1s1", "Catalyst temperature bank 1 sensor 1", "°C"),
+    0x3E: ("catalyst_temp_b1s2", "Catalyst temperature bank 1 sensor 2", "°C"),
     0x42: ("module_voltage", "Control-module voltage", "V"),
+    0x43: ("absolute_load", "Absolute load", "%"),
+    0x44: ("commanded_equivalence_ratio", "Commanded equivalence ratio", "λ"),
+    0x45: ("relative_throttle", "Relative throttle position", "%"),
+    0x47: ("absolute_throttle_b", "Absolute throttle position B", "%"),
+    0x49: ("accelerator_pedal_d", "Accelerator pedal position D", "%"),
+    0x4A: ("accelerator_pedal_e", "Accelerator pedal position E", "%"),
+    0x4C: ("commanded_throttle", "Commanded throttle actuator", "%"),
+    0x4D: ("time_with_mil", "Time with MIL on", "min"),
+    0x4E: ("time_since_clear", "Time since codes cleared", "min"),
+    0x51: ("fuel_type", "Fuel type", None),
+    0x53: ("absolute_evap_pressure", "Absolute evaporative-system pressure", "kPa"),
+}
+
+OBD_STANDARDS = {
+    1: "OBD-II (CARB)",
+    2: "OBD (EPA)",
+    3: "OBD and OBD-II",
+    4: "OBD-I",
+    5: "Not OBD compliant",
+    6: "EOBD",
+    7: "EOBD and OBD-II",
+    8: "EOBD and OBD",
+    9: "EOBD, OBD, and OBD-II",
+    10: "JOBD",
+    11: "JOBD and OBD-II",
+    12: "JOBD and EOBD",
+    13: "JOBD, EOBD, and OBD-II",
+    21: "World Wide Harmonized OBD",
+}
+
+FUEL_TYPES = {
+    0: "Not available",
+    1: "Gasoline",
+    2: "Methanol",
+    3: "Ethanol",
+    4: "Diesel",
+    5: "LPG",
+    6: "CNG",
+    7: "Propane",
+    8: "Electric",
 }
 
 
@@ -63,6 +111,7 @@ def decode_supported_pids(response: bytes, base_pid: int = 0x00) -> set[int]:
 
 def decode_live_value(pid: int, response: bytes) -> LiveValue:
     required_lengths = {
+        0x03: 2,
         0x04: 1,
         0x05: 1,
         0x06: 1,
@@ -74,11 +123,29 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
         0x0F: 1,
         0x10: 2,
         0x11: 1,
-        0x2F: 1,
+        0x13: 1,
+        0x1C: 1,
+        0x1F: 2,
         0x21: 2,
+        0x2E: 1,
+        0x2F: 1,
+        0x30: 1,
         0x31: 2,
         0x33: 1,
+        0x3C: 2,
+        0x3E: 2,
         0x42: 2,
+        0x43: 2,
+        0x44: 2,
+        0x45: 1,
+        0x47: 1,
+        0x49: 1,
+        0x4A: 1,
+        0x4C: 1,
+        0x4D: 2,
+        0x4E: 2,
+        0x51: 1,
+        0x53: 2,
     }
     if pid not in PID_LABELS:
         raise ProtocolError(f"No decoder is registered for PID 0x{pid:02X}")
@@ -90,13 +157,13 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
     ):
         raise ProtocolError(f"Invalid Mode 01 response for PID 0x{pid:02X}")
     data = response[2:]
-    if pid in (0x04, 0x11, 0x2F):
+    if pid in (0x04, 0x11, 0x2E, 0x2F, 0x45, 0x47, 0x49, 0x4A, 0x4C):
         value = round(data[0] * 100 / 255, 1)
     elif pid in (0x06, 0x07):
         value = round(data[0] * 100 / 128 - 100, 1)
     elif pid in (0x05, 0x0F):
         value = data[0] - 40
-    elif pid == 0x0B or pid == 0x0D:
+    elif pid in (0x0B, 0x0D, 0x30):
         value = data[0]
     elif pid == 0x0E:
         value = data[0] / 2 - 64
@@ -106,10 +173,41 @@ def decode_live_value(pid: int, response: bytes) -> LiveValue:
         value = ((data[0] << 8) + data[1]) / 100
     elif pid == 0x42:
         value = ((data[0] << 8) + data[1]) / 1000
-    elif pid in (0x21, 0x31):
+    elif pid in (0x1F, 0x21, 0x31, 0x4D, 0x4E):
         value = (data[0] << 8) + data[1]
     elif pid == 0x33:
         value = data[0]
+    elif pid in (0x3C, 0x3E):
+        value = ((data[0] << 8) + data[1]) / 10 - 40
+    elif pid == 0x43:
+        value = round(((data[0] << 8) + data[1]) * 100 / 255, 1)
+    elif pid == 0x44:
+        value = round(((data[0] << 8) + data[1]) * 2 / 65536, 3)
+    elif pid == 0x53:
+        value = ((data[0] << 8) + data[1]) / 200
+    elif pid == 0x03:
+        states = {
+            0x01: "open loop (temperature)",
+            0x02: "closed loop",
+            0x04: "open loop (load/deceleration)",
+            0x08: "open loop (fault)",
+            0x10: "closed loop (fault)",
+        }
+        active = [
+            f"bank {bank}: {states.get(code, f'unknown 0x{code:02X}')}"
+            for bank, code in enumerate(data[:2], start=1)
+            if code
+        ]
+        value = "; ".join(active) or "Not reported"
+    elif pid == 0x13:
+        value = (
+            ", ".join(f"B{bit // 4 + 1}S{bit % 4 + 1}" for bit in range(8) if data[0] & (1 << bit))
+            or "None"
+        )
+    elif pid == 0x1C:
+        value = OBD_STANDARDS.get(data[0], f"Standard code 0x{data[0]:02X}")
+    elif pid == 0x51:
+        value = FUEL_TYPES.get(data[0], f"Fuel type code 0x{data[0]:02X}")
     key, label, unit = PID_LABELS[pid]
     return LiveValue(key, label, value, unit)
 
@@ -163,11 +261,14 @@ def decode_readiness_status(response: bytes) -> ReadinessStatus:
 def decode_dtcs(response: bytes, status: str) -> list[DiagnosticTroubleCode]:
     if not response or response[0] not in (0x43, 0x47, 0x4A):
         raise ProtocolError("Invalid diagnostic trouble code response")
-    if (len(response) - 1) % 2:
-        raise ProtocolError("Diagnostic trouble code response has an incomplete code")
+    data = response[1:]
+    if len(data) % 2:
+        if data[-1] != 0:
+            raise ProtocolError("Diagnostic trouble code response has an incomplete code")
+        data = data[:-1]
     result = []
-    for index in range(1, len(response) - 1, 2):
-        first, second = response[index], response[index + 1]
+    for index in range(0, len(data), 2):
+        first, second = data[index], data[index + 1]
         if first == 0 and second == 0:
             continue
         prefix = "PCBU"[(first >> 6) & 0b11]

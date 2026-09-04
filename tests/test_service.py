@@ -14,6 +14,7 @@ def test_demo_scan_returns_vehicle_data() -> None:
     assert result.vin == "1HGCM82633A004352"
     assert any(value.key == "rpm" for value in result.live_values)
     assert result.trouble_codes[0].code == "P0133"
+    assert result.warnings == []
 
 
 def test_safety_policy_blocks_mutating_service() -> None:

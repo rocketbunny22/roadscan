@@ -26,7 +26,18 @@ def test_parses_indexed_multiline_response() -> None:
     ) == [bytes.fromhex("490201314847434D383236333341303034333532")]
 
 
-@pytest.mark.parametrize("raw", ["STOPPED\r", "41 0C 1AF\r", "GARBAGE\r"])
+def test_parses_can_multiline_response_with_hex_length_header() -> None:
+    assert Elm327Transport._parse_obd_response(
+        "014\r0: 49 02 01 31 44 34\r1: 47 50 30 30 52 35 35\r2: 42 31 32 33 34 35 36\r"
+    ) == [bytes.fromhex("4902013144344750303052353542313233343536")]
+
+
+def test_indexed_response_length_must_match_payload() -> None:
+    with pytest.raises(TransportError, match="declared 20 bytes but returned 6"):
+        Elm327Transport._parse_obd_response("014\r0: 49 02 01 31 44 34\r")
+
+
+@pytest.mark.parametrize("raw", ["STOPPED\r", "41 0C 1AF\r", "GARBAGE\r", "014\r"])
 def test_adapter_errors_and_malformed_data_are_rejected(raw: str) -> None:
     with pytest.raises(TransportError):
         Elm327Transport._parse_obd_response(raw)
@@ -39,6 +50,11 @@ def test_request_returns_each_ecu_response(monkeypatch: pytest.MonkeyPatch) -> N
         bytes.fromhex("410C1AF8"),
         bytes.fromhex("410C1B00"),
     ]
+
+
+def test_discovered_identifier_is_used_as_transport_name() -> None:
+    transport = Elm327Transport("/dev/ttyUSB0", 115200, "ELM327 v1.4b")
+    assert transport.name == "ELM327 v1.4b serial adapter"
 
 
 def test_first_request_allows_time_for_automatic_protocol_search(

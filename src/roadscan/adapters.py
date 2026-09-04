@@ -16,6 +16,7 @@ class AdapterCandidate:
     device: str
     label: str
     baudrate: int = 38400
+    identifier: str | None = None
 
 
 def identify_serial_adapter(
@@ -90,6 +91,7 @@ def discover_serial_adapters() -> list[AdapterCandidate]:
                         port.device,
                         f"{port.device} — {identifier}",
                         baudrate,
+                        identifier,
                     )
                 )
                 break
