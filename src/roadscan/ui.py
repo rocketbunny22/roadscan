@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-import json
 import sqlite3
+from dataclasses import asdict
+from datetime import datetime
 from queue import Empty, Queue
 from threading import Event
+from typing import Any
 
 from roadscan.adapters import AdapterCandidate, discover_serial_adapters
 from roadscan.errors import ProtocolError, RoadScanError
@@ -13,6 +15,97 @@ from roadscan.service import DiagnosticService
 from roadscan.storage import DEFAULT_HISTORY_PATH, ScanHistory
 from roadscan.transports.base import ObdTransport
 from roadscan.transports.elm327 import Elm327Transport
+
+
+def _format_scan_time(value: object) -> str:
+    if not value:
+        return "Unknown date"
+    try:
+        parsed = datetime.fromisoformat(str(value)).astimezone()
+    except ValueError:
+        return str(value)
+    return parsed.strftime("%b %d, %Y at %I:%M %p").replace(" 0", " ")
+
+
+def format_history_label(record: dict[str, Any]) -> str:
+    trouble_codes = record.get("trouble_codes")
+    code_count = len(trouble_codes) if isinstance(trouble_codes, list) else 0
+    vin = record.get("vin") or "VIN unavailable"
+    code_label = "DTC" if code_count == 1 else "DTCs"
+    return f"{_format_scan_time(record.get('started_at'))} — {vin} — {code_count} {code_label}"
+
+
+def format_scan_record(
+    record: dict[str, Any], *, monitoring: bool = False, show_started_at: bool = False
+) -> str:
+    lines: list[str] = []
+    if show_started_at:
+        lines.append(f"Scan: {_format_scan_time(record.get('started_at'))}")
+    lines.extend(
+        [
+            f"Adapter: {record.get('adapter_name') or 'Unknown adapter'}",
+            f"VIN: {record.get('vin') or 'Unavailable'}",
+        ]
+    )
+
+    readiness = record.get("readiness")
+    if isinstance(readiness, dict):
+        incomplete = readiness.get("incomplete_monitors")
+        incomplete_text = (
+            ", ".join(str(monitor) for monitor in incomplete)
+            if isinstance(incomplete, (list, tuple))
+            else ""
+        )
+        lines.extend(
+            [
+                "",
+                (
+                    "Readiness: "
+                    f"MIL {'ON' if readiness.get('mil_on') else 'off'}; "
+                    f"{readiness.get('stored_dtc_count', 0)} stored DTC(s); "
+                    f"{readiness.get('ignition_type') or 'unknown ignition type'}"
+                ),
+                f"Incomplete monitors: {incomplete_text or 'None'}",
+            ]
+        )
+
+    lines.extend(["", "Live data (monitoring):" if monitoring else "Live data:"])
+    live_values = record.get("live_values")
+    live_value_count = 0
+    if isinstance(live_values, list):
+        for live_value in live_values:
+            if not isinstance(live_value, dict):
+                continue
+            unit = live_value.get("unit")
+            suffix = f" {unit}" if unit else ""
+            lines.append(
+                f"• {live_value.get('label') or live_value.get('key') or 'Unknown value'}: "
+                f"{live_value.get('value', 'Unavailable')}{suffix}"
+            )
+            live_value_count += 1
+    if not live_value_count:
+        lines.append("• None")
+
+    lines.extend(["", "Trouble codes:"])
+    trouble_codes = record.get("trouble_codes")
+    trouble_code_count = 0
+    if isinstance(trouble_codes, list):
+        for trouble_code in trouble_codes:
+            if not isinstance(trouble_code, dict):
+                continue
+            description = trouble_code.get("description") or "No description available"
+            status = trouble_code.get("status") or "unknown status"
+            lines.append(
+                f"• {trouble_code.get('code') or 'Unknown code'} ({status}): {description}"
+            )
+            trouble_code_count += 1
+    if not trouble_code_count:
+        lines.append("• None")
+
+    warnings = record.get("warnings")
+    if isinstance(warnings, list) and warnings:
+        lines.extend(["", "Warnings:", *[f"• {warning}" for warning in warnings]])
+    return "\n".join(lines)
 
 
 def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
@@ -129,6 +222,8 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.poll_thread: QThread | None = None
             self.pending_scan: ObdTransport | None = None
             self.closing = False
+            self.showing_history = False
+            self.history_records: list[dict[str, Any]] = []
             self.worker_events: Queue[tuple[str, object]] = Queue()
 
             root = QWidget()
@@ -149,12 +244,22 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.monitor_button = QPushButton("Start live monitoring")
             self.monitor_button.setEnabled(False)
             self.monitor_button.clicked.connect(self.toggle_monitoring)
-            history = QPushButton("Show history")
-            history.clicked.connect(self.show_history)
+            self.history_button = QPushButton("Show history")
+            self.history_button.clicked.connect(self.toggle_history)
             actions.addWidget(self.scan_button)
             actions.addWidget(self.monitor_button)
-            actions.addWidget(history)
+            actions.addWidget(self.history_button)
             layout.addLayout(actions)
+            history_row = QHBoxLayout()
+            self.history_label = QLabel("Saved scan:")
+            self.history_picker = QComboBox()
+            self.history_picker.setAccessibleName("Saved scan")
+            self.history_picker.currentIndexChanged.connect(self.show_selected_history)
+            self.history_label.hide()
+            self.history_picker.hide()
+            history_row.addWidget(self.history_label)
+            history_row.addWidget(self.history_picker)
+            layout.addLayout(history_row)
             self.output = QTextEdit(readOnly=True)
             layout.addWidget(self.output)
             self.setCentralWidget(root)
@@ -210,6 +315,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.start_scan(active)
 
         def start_scan(self, active: ObdTransport) -> None:
+            self.leave_history_view()
             self.active_transport = active
             self.live_values.clear()
             self.worker = ScanWorker(active, save_history)
@@ -325,33 +431,34 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 self.start_scan(active)
 
         def render_result(self, monitoring: bool = False) -> None:
-            if self.last_result is None:
+            if self.last_result is None or self.showing_history:
                 return
-            result = self.last_result
-            lines = [f"Adapter: {result.adapter_name}", f"VIN: {result.vin or 'Unavailable'}"]
-            if result.readiness is not None:
-                readiness = result.readiness
-                lines.extend(
-                    [
-                        "",
-                        f"Readiness: MIL {'ON' if readiness.mil_on else 'off'}; {readiness.stored_dtc_count} stored DTC(s); {readiness.ignition_type}",
-                        "Incomplete monitors: "
-                        + (", ".join(readiness.incomplete_monitors) or "None"),
-                    ]
-                )
-            lines.extend(["", "Live data (monitoring):" if monitoring else "Live data:"])
-            lines.extend(
-                f"• {value.label}: {value.value} {value.unit or ''}"
-                for values in self.live_values.values()
-                for value in values
-            )
-            lines.append("\nTrouble codes:")
-            lines.extend(
-                f"• {dtc.code} ({dtc.status}): {dtc.description}" for dtc in result.trouble_codes
-            ) or lines.append("• None")
-            if result.warnings:
-                lines.extend(["\nWarnings:", *[f"• {warning}" for warning in result.warnings]])
-            self.output.setPlainText("\n".join(lines))
+            record = self.last_result.as_dict()
+            record["live_values"] = [
+                asdict(value) for values in self.live_values.values() for value in values
+            ]
+            self.output.setPlainText(format_scan_record(record, monitoring=monitoring))
+
+        def leave_history_view(self) -> None:
+            self.showing_history = False
+            self.history_button.setText("Show history")
+            self.history_label.hide()
+            self.history_picker.hide()
+
+        def show_current_scan(self) -> None:
+            self.leave_history_view()
+            if self.last_result is not None:
+                self.render_result(monitoring=self.poller is not None)
+                self.status.setText("Showing the current session's latest scan.")
+            else:
+                self.output.setPlainText("No scan has been run in this session yet.")
+                self.status.setText("Showing the current session. No scan has been run yet.")
+
+        def toggle_history(self) -> None:
+            if self.showing_history:
+                self.show_current_scan()
+            else:
+                self.show_history()
 
         def show_history(self) -> None:
             try:
@@ -359,8 +466,33 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             except (OSError, sqlite3.Error, ValueError) as error:
                 self.output.setPlainText(f"Could not load scan history: {error}")
                 return
+            self.showing_history = True
+            self.history_records = records
+            self.history_button.setText("Back to current scan")
+            self.history_picker.blockSignals(True)
+            self.history_picker.clear()
+            for index, record in enumerate(records):
+                self.history_picker.addItem(format_history_label(record), index)
+            self.history_picker.blockSignals(False)
+            self.history_label.setVisible(bool(records))
+            self.history_picker.setVisible(bool(records))
+            if records:
+                self.history_picker.setCurrentIndex(0)
+                self.show_selected_history(0)
+            else:
+                self.output.setPlainText("No saved scans yet.")
+                self.status.setText("No scans are stored in local history yet.")
+
+        @Slot(int)
+        def show_selected_history(self, index: int) -> None:
+            if not self.showing_history or not 0 <= index < len(self.history_records):
+                return
             self.output.setPlainText(
-                json.dumps(records, indent=2) if records else "No saved scans yet."
+                format_scan_record(self.history_records[index], show_started_at=True)
+            )
+            self.status.setText(
+                f"Showing saved scan {index + 1} of {len(self.history_records)}. "
+                "History is stored locally."
             )
 
         def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]

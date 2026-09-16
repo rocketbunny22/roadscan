@@ -1,12 +1,16 @@
 import os
+from datetime import UTC, datetime
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.pop("QT_QPA_PLATFORMTHEME", None)
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTextEdit
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QTextEdit
 
+from roadscan import ui
 from roadscan.demo import demo_transport
+from roadscan.models import DiagnosticTroubleCode, LiveValue, ScanResult
+from roadscan.storage import ScanHistory
 from roadscan.ui import run_gui
 
 
@@ -152,3 +156,66 @@ def test_gui_preserves_multiple_ecu_values_and_replaces_each_poll_sample() -> No
     assert "Engine RPM: 2400.0 rpm" in snapshots["single"]
     for output in snapshots.values():
         assert "Vehicle speed: 60 km/h" in output
+
+
+def test_history_is_readable_and_can_return_to_current_view(tmp_path, monkeypatch) -> None:
+    history_path = tmp_path / "scans.db"
+    result = ScanResult(
+        started_at=datetime(2026, 9, 16, 14, 30, tzinfo=UTC),
+        adapter_name="Saved ELM327",
+        vin="1HGCM82633A004352",
+        live_values=[LiveValue("rpm", "Engine RPM", 850.0, "rpm")],
+        trouble_codes=[DiagnosticTroubleCode("P0133", "stored", "Oxygen sensor response is slow")],
+        warnings=["Saved warning"],
+    )
+    ScanHistory(history_path).save(result)
+    monkeypatch.setattr(ui, "DEFAULT_HISTORY_PATH", history_path)
+
+    app = QApplication.instance() or QApplication([])
+    state: dict[str, object] = {}
+
+    def inspect_history() -> None:
+        window = next(
+            candidate
+            for candidate in app.topLevelWidgets()
+            if candidate.isVisible() and candidate.windowTitle().startswith("RoadScan")
+        )
+        history_button = next(
+            button for button in window.findChildren(QPushButton) if button.text() == "Show history"
+        )
+        history_button.click()
+        output = window.findChild(QTextEdit).toPlainText()
+        history_picker = next(
+            picker
+            for picker in window.findChildren(QComboBox)
+            if picker.accessibleName() == "Saved scan"
+        )
+        state["history_output"] = output
+        state["history_label"] = history_picker.currentText()
+        state["history_visible"] = history_picker.isVisible()
+        state["back_label"] = history_button.text()
+        history_button.click()
+        state["current_output"] = window.findChild(QTextEdit).toPlainText()
+        state["current_label"] = history_button.text()
+        window.close()
+
+    QTimer.singleShot(0, inspect_history)
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(app.quit)
+    timeout.start(2000)
+    try:
+        assert run_gui(demo_transport(), save_history=False) == 0
+    finally:
+        timeout.stop()
+
+    assert state["history_visible"] is True
+    assert state["back_label"] == "Back to current scan"
+    assert "Sep 16, 2026" in str(state["history_label"])
+    assert "1HGCM82633A004352" in str(state["history_label"])
+    assert "Adapter: Saved ELM327" in str(state["history_output"])
+    assert "Engine RPM: 850.0 rpm" in str(state["history_output"])
+    assert "P0133 (stored): Oxygen sensor response is slow" in str(state["history_output"])
+    assert '"adapter_name"' not in str(state["history_output"])
+    assert state["current_output"] == "No scan has been run in this session yet."
+    assert state["current_label"] == "Show history"
