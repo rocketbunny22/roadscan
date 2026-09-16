@@ -1,4 +1,4 @@
-"""Read-only generic OBD-II transport over Linux SocketCAN and ISO-TP."""
+"""Allowlisted generic OBD-II transport over Linux SocketCAN and ISO-TP."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ class SocketCanTransport(ObdTransport):
     Requests use the functional OBD identifier ``0x7DF`` by default. Responses
     are accepted from the normal ECU range ``0x7E8`` through ``0x7EF`` and are
     reassembled from ISO-TP single, first, and consecutive frames. The transport
-    sends ISO-TP flow-control frames only to complete a read-only request.
+    sends ISO-TP flow-control frames only to complete an allowlisted request.
     """
 
     name = "SocketCAN OBD adapter"

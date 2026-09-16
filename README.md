@@ -1,9 +1,10 @@
 # RoadScan
 
-RoadScan is a safe, Linux-first foundation for a desktop OBD-II scanner. Version 0.1
-is intentionally read-only: it reads generic emissions data, VINs, and diagnostic
-trouble codes. It does not clear faults, run actuator tests, program ECUs, or offer
-arbitrary CAN transmission.
+RoadScan is a safety-focused, Linux-first desktop OBD-II scanner. Normal diagnostics
+are read-only and cover generic emissions data, VINs, and diagnostic trouble codes.
+The desktop app also offers a separately guarded Mode 04 workflow for clearing
+emissions-related diagnostic information. It does not run actuator tests, program
+ECUs, or offer arbitrary CAN transmission.
 
 ## What is included
 
@@ -16,9 +17,10 @@ arbitrary CAN transmission.
 - Supported-PID handling, common live values, VINs, and DTC descriptions
 - Local SQLite scan history
 - A responsive PySide6 desktop dashboard with cancellable scans, live monitoring, and history
+- Guarded Mode 04 clearing with typed confirmation and saved pre/post scans
 - CLI scan-history listing and JSON/CSV export
 
-SocketCAN and ELM327 both run through the same read-only diagnostic service. SocketCAN
+SocketCAN and ELM327 both run through the same diagnostic service. SocketCAN
 currently supports standard 11-bit OBD identifiers (functional requests at `0x7DF`,
 responses `0x7E8`–`0x7EF`) and ISO-TP single- and multi-frame responses.
 
@@ -52,15 +54,24 @@ roadscan scan --can-channel can0
 roadscan gui --can-channel can0
 ```
 
-RoadScan does not configure CAN interfaces or transmit arbitrary CAN frames. Its only
-SocketCAN transmissions are allowlisted OBD requests and the ISO-TP flow-control frame
-needed to receive a multi-frame response.
+RoadScan does not configure CAN interfaces or transmit arbitrary CAN frames. Its
+SocketCAN transmissions are allowlisted generic OBD requests and the ISO-TP
+flow-control frames needed to receive multi-frame responses.
 
 ## Safety model
 
-The `ReadOnlyPolicy` only permits the query services used by the scanner. Future
-write-capable features must be separately designed, reviewed, disabled by default, and
-guarded by explicit user confirmation.
+The `ReadOnlyPolicy` continues to permit only query services. Code clearing is not
+added to that allowlist: a separate policy accepts only the exact, parameterless Mode
+04 request, and only the guarded desktop workflow calls it. Clearing is disabled until
+a scan succeeds and requires the user to confirm the vehicle is parked with the engine
+off and ignition on by typing `CLEAR`. RoadScan then saves a fresh pre-clear scan,
+rejects measured nonzero RPM or speed, sends Mode 04 once, requires a positive
+acknowledgement, and saves a verification scan.
+
+Clearing codes does not repair a fault. It can erase stored and pending DTCs,
+freeze-frame data, and emissions readiness results. Permanent DTCs may remain until
+the vehicle's own criteria are satisfied. Do not use this feature before recording
+information needed for diagnosis or emissions inspection.
 
 ## Build a standalone AppImage
 

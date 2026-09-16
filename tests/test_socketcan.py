@@ -48,6 +48,13 @@ def test_sends_single_frame_request_and_receives_a_response() -> None:
     assert bytes(bus.sent[0].data) == bytes.fromhex("02010C0000000000")
 
 
+def test_sends_parameterless_mode04_request_and_receives_acknowledgement() -> None:
+    transport, bus = connected_transport([frame(0x7E8, bytes.fromhex("0144"))])
+
+    assert transport.request(b"\x04") == [b"\x44"]
+    assert bytes(bus.sent[0].data) == bytes.fromhex("0104000000000000")
+
+
 def test_reassembles_multiframe_response_and_sends_flow_control() -> None:
     response = bytes.fromhex("490201314847434D383236333341303034333532")
     frames = [

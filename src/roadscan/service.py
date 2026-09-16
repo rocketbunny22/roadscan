@@ -2,7 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from roadscan.errors import ProtocolError, RoadScanError, ScanCancelledError
+from roadscan.errors import (
+    ClearCodesOutcomeUnknown,
+    ProtocolError,
+    RoadScanError,
+    SafetyError,
+    ScanCancelledError,
+)
 from roadscan.models import ReadinessStatus, ScanResult
 from roadscan.protocol import (
     PID_LABELS,
@@ -13,11 +19,13 @@ from roadscan.protocol import (
     decode_vin_responses,
     positive_responses,
 )
-from roadscan.safety import ReadOnlyPolicy
+from roadscan.safety import ClearCodesPolicy, ReadOnlyPolicy
 from roadscan.transports.base import ObdTransport
 
 
 class DiagnosticService:
+    clear_confirmation = "CLEAR"
+
     def __init__(self, transport: ObdTransport, policy: ReadOnlyPolicy | None = None) -> None:
         self.transport = transport
         self.policy = policy or ReadOnlyPolicy()
@@ -25,6 +33,39 @@ class DiagnosticService:
     def request(self, payload: bytes) -> list[bytes]:
         self.policy.validate(payload)
         return self.transport.request(payload)
+
+    def clear_trouble_codes(
+        self,
+        pre_clear_result: ScanResult,
+        *,
+        confirmation: str,
+        engine_off_confirmed: bool,
+    ) -> int:
+        """Clear emissions-related diagnostic information with fail-closed guards.
+
+        This deliberately bypasses ``request`` so the normal read-only policy remains
+        unchanged. The dedicated policy accepts only the single-byte Mode 04 command.
+        """
+        if confirmation != self.clear_confirmation:
+            raise SafetyError(f"Type {self.clear_confirmation} to confirm code clearing")
+        if not engine_off_confirmed:
+            raise SafetyError("Confirm that the vehicle is parked with the engine off")
+        if any(
+            value.key in {"rpm", "speed"} and float(value.value) > 0
+            for value in pre_clear_result.live_values
+        ):
+            raise SafetyError("Code clearing is blocked because the vehicle appears to be running")
+
+        payload = ClearCodesPolicy.request
+        ClearCodesPolicy().validate(payload)
+        try:
+            return len(positive_responses(self.transport.request(payload), 0x04))
+        except RoadScanError as error:
+            raise ClearCodesOutcomeUnknown(
+                "A Mode 04 request was attempted but was not positively acknowledged; "
+                "the outcome is unknown. Do not retry automatically. Run a diagnostic scan "
+                "to inspect the vehicle state."
+            ) from error
 
     def scan(
         self,

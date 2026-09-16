@@ -8,7 +8,7 @@ from threading import Event
 from typing import Any
 
 from roadscan.adapters import AdapterCandidate, discover_serial_adapters
-from roadscan.errors import ProtocolError, RoadScanError
+from roadscan.errors import ClearCodesOutcomeUnknown, ProtocolError, RoadScanError
 from roadscan.models import LiveValue, ScanResult
 from roadscan.protocol import PID_LABELS, decode_live_value, positive_responses
 from roadscan.service import DiagnosticService
@@ -115,8 +115,10 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             QApplication,
             QComboBox,
             QHBoxLayout,
+            QInputDialog,
             QLabel,
             QMainWindow,
+            QMessageBox,
             QPushButton,
             QTextEdit,
             QVBoxLayout,
@@ -206,10 +208,68 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             finally:
                 self.stopped.emit()
 
+    class ClearCodesWorker(QObject):
+        progress = Signal(str)
+        completed = Signal(object)
+        failed = Signal(str)
+
+        def __init__(
+            self,
+            active_transport: ObdTransport,
+            confirmation: str,
+            engine_off_confirmed: bool,
+        ) -> None:
+            super().__init__()
+            self.transport = active_transport
+            self.confirmation = confirmation
+            self.engine_off_confirmed = engine_off_confirmed
+
+        @Slot()
+        def run(self) -> None:
+            clear_acknowledged = False
+            try:
+                self.progress.emit("Running and saving the required pre-clear scan…")
+                with self.transport:
+                    service = DiagnosticService(self.transport)
+                    pre_clear = service.scan(
+                        on_progress=lambda message: self.progress.emit(f"Pre-clear: {message}")
+                    )
+                    pre_clear.warnings.append(
+                        "Pre-clear safety snapshot; diagnostic information had not been cleared."
+                    )
+                    ScanHistory(DEFAULT_HISTORY_PATH).save(pre_clear)
+                    self.progress.emit("Sending the confirmed Mode 04 request once…")
+                    service.clear_trouble_codes(
+                        pre_clear,
+                        confirmation=self.confirmation,
+                        engine_off_confirmed=self.engine_off_confirmed,
+                    )
+                    clear_acknowledged = True
+
+                self.progress.emit("Clear acknowledged; running the verification scan…")
+                with self.transport:
+                    post_clear = DiagnosticService(self.transport).scan(
+                        on_progress=lambda message: self.progress.emit(f"Verification: {message}")
+                    )
+                post_clear.warnings.append(
+                    "Post-clear verification scan after an acknowledged Mode 04 request."
+                )
+                ScanHistory(DEFAULT_HISTORY_PATH).save(post_clear)
+                self.completed.emit(post_clear)
+            except ClearCodesOutcomeUnknown as error:
+                self.failed.emit(str(error))
+            except Exception as error:  # noqa: BLE001 - worker boundary must always signal completion
+                if clear_acknowledged:
+                    self.failed.emit(
+                        f"The vehicle acknowledged code clearing, but verification failed: {error}"
+                    )
+                else:
+                    self.failed.emit(f"Codes were not cleared: {error}")
+
     class MainWindow(QMainWindow):
         def __init__(self) -> None:
             super().__init__()
-            self.setWindowTitle("RoadScan — Read-only OBD-II diagnostics")
+            self.setWindowTitle("RoadScan — OBD-II diagnostics")
             self.resize(760, 560)
             self.transport = transport
             self.active_transport: ObdTransport | None = None
@@ -220,6 +280,8 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.thread: QThread | None = None
             self.poller: PollWorker | None = None
             self.poll_thread: QThread | None = None
+            self.clear_worker: ClearCodesWorker | None = None
+            self.clear_thread: QThread | None = None
             self.pending_scan: ObdTransport | None = None
             self.closing = False
             self.showing_history = False
@@ -228,7 +290,12 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
 
             root = QWidget()
             layout = QVBoxLayout(root)
-            layout.addWidget(QLabel("RoadScan only performs read-only generic OBD-II diagnostics."))
+            layout.addWidget(
+                QLabel(
+                    "RoadScan performs read-only diagnostics. Code clearing is separately "
+                    "guarded and requires confirmation."
+                )
+            )
             self.status = QLabel()
             self.picker = QComboBox()
             refresh = QPushButton("Refresh adapters")
@@ -244,10 +311,17 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.monitor_button = QPushButton("Start live monitoring")
             self.monitor_button.setEnabled(False)
             self.monitor_button.clicked.connect(self.toggle_monitoring)
+            self.clear_button = QPushButton("Clear trouble codes")
+            self.clear_button.setEnabled(False)
+            self.clear_button.setToolTip(
+                "Requires a successful scan, local audit history, and typed confirmation"
+            )
+            self.clear_button.clicked.connect(self.confirm_clear_codes)
             self.history_button = QPushButton("Show history")
             self.history_button.clicked.connect(self.toggle_history)
             actions.addWidget(self.scan_button)
             actions.addWidget(self.monitor_button)
+            actions.addWidget(self.clear_button)
             actions.addWidget(self.history_button)
             layout.addLayout(actions)
             history_row = QHBoxLayout()
@@ -298,6 +372,8 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             )
 
         def scan(self) -> None:
+            if self.clear_worker is not None:
+                return
             if self.worker is not None:
                 self.worker.cancel()
                 self.status.setText("Cancelling after the current request…")
@@ -337,6 +413,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.thread.finished.connect(lambda: self.worker_events.put(("scan_finished", None)))
             self.scan_button.setText("Cancel scan")
             self.monitor_button.setEnabled(False)
+            self.clear_button.setEnabled(False)
             self.status.setText("Starting read-only scan…")
             self.thread.start()
 
@@ -349,6 +426,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.render_result()
             self.status.setText("Scan complete. Saved to local history when available.")
             self.monitor_button.setEnabled(bool(result.live_values))
+            self.clear_button.setEnabled(save_history)
 
         @Slot(str)
         def scan_failed(self, message: str) -> None:
@@ -384,6 +462,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 lambda: self.worker_events.put(("poll_finished", None))
             )
             self.monitor_button.setText("Stop live monitoring")
+            self.clear_button.setEnabled(False)
             self.status.setText("Live monitoring is running in the background.")
             self.poll_thread.start()
 
@@ -405,6 +484,10 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 "live_values": self.live_values_received,
                 "poll_failed": lambda value: self.poll_failed(str(value)),
                 "poll_finished": lambda _: self.poll_finished(),
+                "clear_progress": lambda value: self.status.setText(str(value)),
+                "clear_completed": self.clear_completed,
+                "clear_failed": lambda value: self.clear_failed(str(value)),
+                "clear_finished": lambda _: self.clear_finished(),
             }
             while True:
                 try:
@@ -425,10 +508,115 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.poll_thread = None
             self.monitor_button.setText("Start live monitoring")
             self.monitor_button.setEnabled(self.last_result is not None and bool(self.live_values))
+            self.clear_button.setEnabled(self.last_result is not None and save_history)
             if self.pending_scan is not None and not self.closing:
                 active = self.pending_scan
                 self.pending_scan = None
                 self.start_scan(active)
+
+        def confirm_clear_codes(self) -> None:
+            if self.worker is not None or self.clear_worker is not None:
+                return
+            if self.poller is not None:
+                self.status.setText("Stop live monitoring before clearing trouble codes.")
+                return
+            if self.last_result is None or self.active_transport is None:
+                self.status.setText("Run a diagnostic scan before clearing trouble codes.")
+                return
+            if not save_history:
+                self.status.setText("Code clearing is unavailable without local audit history.")
+                return
+
+            confirmation, accepted = QInputDialog.getText(
+                self,
+                "Clear emissions-related diagnostic information",
+                "This does not repair the underlying fault. It can erase stored and pending "
+                "codes, freeze-frame data, and readiness results; permanent codes may remain.\n\n"
+                "Park safely, turn the engine OFF, and leave the ignition ON. A fresh pre-clear "
+                "scan and a verification scan will be saved locally.\n\n"
+                "Type CLEAR to confirm:",
+            )
+            if not accepted:
+                self.status.setText("Code clearing cancelled.")
+                return
+            if confirmation != DiagnosticService.clear_confirmation:
+                QMessageBox.warning(
+                    self,
+                    "Codes not cleared",
+                    "Confirmation did not exactly match CLEAR. No command was sent.",
+                )
+                self.status.setText("Codes were not cleared: exact confirmation is required.")
+                return
+            self.start_clear_codes(
+                self.active_transport,
+                confirmation=confirmation,
+                engine_off_confirmed=True,
+            )
+
+        def start_clear_codes(
+            self,
+            active: ObdTransport,
+            *,
+            confirmation: str,
+            engine_off_confirmed: bool,
+        ) -> None:
+            self.leave_history_view()
+            self.clear_worker = ClearCodesWorker(
+                active,
+                confirmation=confirmation,
+                engine_off_confirmed=engine_off_confirmed,
+            )
+            self.clear_thread = QThread(self)
+            self.clear_worker.moveToThread(self.clear_thread)
+            self.clear_thread.started.connect(self.clear_worker.run)
+            self.clear_worker.progress.connect(
+                lambda message: self.worker_events.put(("clear_progress", message))
+            )
+            self.clear_worker.completed.connect(
+                lambda result: self.worker_events.put(("clear_completed", result))
+            )
+            self.clear_worker.failed.connect(
+                lambda message: self.worker_events.put(("clear_failed", message))
+            )
+            self.clear_worker.completed.connect(self.clear_thread.quit)
+            self.clear_worker.failed.connect(self.clear_thread.quit)
+            self.clear_thread.finished.connect(self.clear_worker.deleteLater)
+            self.clear_thread.finished.connect(
+                lambda: self.worker_events.put(("clear_finished", None))
+            )
+            self.scan_button.setEnabled(False)
+            self.monitor_button.setEnabled(False)
+            self.clear_button.setEnabled(False)
+            self.clear_button.setText("Clearing codes…")
+            self.status.setText("Starting guarded code-clearing workflow…")
+            self.clear_thread.start()
+
+        @Slot(object)
+        def clear_completed(self, result: ScanResult) -> None:
+            self.last_result = result
+            self.live_values = {}
+            for value in result.live_values:
+                self.live_values.setdefault(value.key, []).append(value)
+            self.render_result()
+            count = len(result.trouble_codes)
+            self.status.setText(
+                "Clear request acknowledged. Verification found "
+                f"{count} remaining diagnostic trouble code(s)."
+            )
+
+        @Slot(str)
+        def clear_failed(self, message: str) -> None:
+            self.status.setText(message)
+            QMessageBox.warning(self, "Code-clearing result", message)
+
+        @Slot()
+        def clear_finished(self) -> None:
+            self.clear_worker = None
+            self.clear_thread = None
+            self.clear_button.setText("Clear trouble codes")
+            self.scan_button.setEnabled(True)
+            self.monitor_button.setEnabled(self.last_result is not None and bool(self.live_values))
+            self.clear_button.setEnabled(self.last_result is not None and save_history)
 
         def render_result(self, monitoring: bool = False) -> None:
             if self.last_result is None or self.showing_history:
@@ -501,7 +689,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             if self.worker is not None:
                 self.worker.cancel()
             self.stop_monitoring()
-            for thread in (self.thread, self.poll_thread):
+            for thread in (self.thread, self.poll_thread, self.clear_thread):
                 if thread is not None and thread.isRunning():
                     thread.quit()
                     if not thread.wait(30_000):

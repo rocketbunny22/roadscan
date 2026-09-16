@@ -11,6 +11,7 @@ from roadscan import ui
 from roadscan.demo import demo_transport
 from roadscan.models import DiagnosticTroubleCode, LiveValue, ScanResult
 from roadscan.storage import ScanHistory
+from roadscan.transports.replay import ReplayTransport
 from roadscan.ui import run_gui
 
 
@@ -219,3 +220,82 @@ def test_history_is_readable_and_can_return_to_current_view(tmp_path, monkeypatc
     assert '"adapter_name"' not in str(state["history_output"])
     assert state["current_output"] == "No scan has been run in this session yet."
     assert state["current_label"] == "Show history"
+
+
+def test_guarded_clear_saves_pre_and_post_scans_and_sends_once(tmp_path, monkeypatch) -> None:
+    class ClearingReplayTransport(ReplayTransport):
+        def __init__(self) -> None:
+            responses = dict(demo_transport()._responses)
+            responses[b"\x01\x0c"] = [bytes.fromhex("410C0000")]
+            responses[b"\x01\x0d"] = [bytes.fromhex("410D00")]
+            responses[b"\x04"] = [b"\x44"]
+            super().__init__(responses)
+            self.clear_requests = 0
+
+        def request(self, payload: bytes, timeout_seconds: float = 2.0) -> list[bytes]:
+            responses = super().request(payload, timeout_seconds)
+            if payload == b"\x04":
+                self.clear_requests += 1
+                self._responses[b"\x03"] = [b"\x43\x00\x00"]
+            return responses
+
+    history_path = tmp_path / "scans.db"
+    monkeypatch.setattr(ui, "DEFAULT_HISTORY_PATH", history_path)
+    transport = ClearingReplayTransport()
+    app = QApplication.instance() or QApplication([])
+    state: dict[str, object] = {}
+    phase = "start"
+    window = None
+    attempts = 0
+    timer = QTimer()
+
+    def advance() -> None:
+        nonlocal phase, window, attempts
+        attempts += 1
+        if window is None:
+            window = next(
+                (
+                    candidate
+                    for candidate in app.topLevelWidgets()
+                    if candidate.isVisible() and candidate.windowTitle().startswith("RoadScan")
+                ),
+                None,
+            )
+            if window is None:
+                return
+        if attempts >= 250:
+            timer.stop()
+            window.close()
+            return
+        if phase == "start":
+            window.scan_button.click()
+            phase = "scan"
+        elif phase == "scan" and window.thread is None:
+            window.start_clear_codes(
+                transport,
+                confirmation="CLEAR",
+                engine_off_confirmed=True,
+            )
+            phase = "clear"
+        elif phase == "clear" and window.clear_thread is None:
+            state["output"] = window.output.toPlainText()
+            state["status"] = window.status.text()
+            timer.stop()
+            window.close()
+
+    timer.timeout.connect(advance)
+    timer.start(20)
+    try:
+        assert run_gui(transport, save_history=True) == 0
+    finally:
+        timer.stop()
+
+    records = ScanHistory(history_path).list()
+    assert transport.clear_requests == 1
+    assert len(records) == 3
+    assert any("Pre-clear safety snapshot" in warning for warning in records[1]["warnings"])
+    assert any("Post-clear verification" in warning for warning in records[0]["warnings"])
+    assert records[1]["trouble_codes"][0]["code"] == "P0133"
+    assert records[0]["trouble_codes"] == []
+    assert "P0133" not in str(state["output"])
+    assert str(state["status"]).startswith("Clear request acknowledged")

@@ -1,8 +1,8 @@
 from roadscan.adapters import AdapterCandidate
 from roadscan.demo import demo_transport
-from roadscan.errors import SafetyError, ScanCancelledError
-from roadscan.models import ScanResult
-from roadscan.safety import ReadOnlyPolicy
+from roadscan.errors import ClearCodesOutcomeUnknown, SafetyError, ScanCancelledError
+from roadscan.models import LiveValue, ScanResult
+from roadscan.safety import ClearCodesPolicy, ReadOnlyPolicy
 from roadscan.service import DiagnosticService
 from roadscan.transports.replay import ReplayTransport
 
@@ -23,6 +23,93 @@ def test_safety_policy_blocks_mutating_service() -> None:
     except SafetyError:
         return
     raise AssertionError("Mode 04 must remain blocked")
+
+
+def test_clear_codes_uses_dedicated_policy_and_sends_once() -> None:
+    class RecordingTransport(ReplayTransport):
+        def __init__(self) -> None:
+            super().__init__({b"\x04": [b"\x44"]})
+            self.requests: list[bytes] = []
+
+        def request(self, payload: bytes, timeout_seconds: float = 2.0) -> list[bytes]:
+            self.requests.append(payload)
+            return super().request(payload, timeout_seconds)
+
+    transport = RecordingTransport()
+    with transport:
+        acknowledgements = DiagnosticService(transport).clear_trouble_codes(
+            ScanResult(live_values=[LiveValue("rpm", "Engine RPM", 0, "rpm")]),
+            confirmation="CLEAR",
+            engine_off_confirmed=True,
+        )
+    assert acknowledgements == 1
+    assert transport.requests == [b"\x04"]
+
+
+def test_clear_codes_fails_closed_before_transport_io() -> None:
+    transport = ReplayTransport({b"\x04": [b"\x44"]})
+    service = DiagnosticService(transport)
+    cases = (
+        (ScanResult(), "clear", True),
+        (ScanResult(), "CLEAR", False),
+        (
+            ScanResult(live_values=[LiveValue("rpm", "Engine RPM", 750, "rpm")]),
+            "CLEAR",
+            True,
+        ),
+        (
+            ScanResult(live_values=[LiveValue("speed", "Vehicle speed", 1, "km/h")]),
+            "CLEAR",
+            True,
+        ),
+    )
+    for snapshot, confirmation, engine_off in cases:
+        try:
+            service.clear_trouble_codes(
+                snapshot,
+                confirmation=confirmation,
+                engine_off_confirmed=engine_off,
+            )
+        except SafetyError:
+            pass
+        else:
+            raise AssertionError("An unsafe clear request must be rejected")
+
+
+def test_clear_codes_policy_rejects_every_other_payload() -> None:
+    ClearCodesPolicy().validate(b"\x04")
+    for payload in (b"", b"\x04\x00", b"\x01\x04", b"\x14"):
+        try:
+            ClearCodesPolicy().validate(payload)
+        except SafetyError:
+            pass
+        else:
+            raise AssertionError(f"Unexpected clear payload accepted: {payload.hex()}")
+
+
+def test_unacknowledged_clear_reports_unknown_outcome_without_retry() -> None:
+    class RecordingTransport(ReplayTransport):
+        def __init__(self) -> None:
+            super().__init__({b"\x04": [bytes.fromhex("7F0411")]})
+            self.requests = 0
+
+        def request(self, payload: bytes, timeout_seconds: float = 2.0) -> list[bytes]:
+            self.requests += 1
+            return super().request(payload, timeout_seconds)
+
+    transport = RecordingTransport()
+    with transport:
+        try:
+            DiagnosticService(transport).clear_trouble_codes(
+                ScanResult(),
+                confirmation="CLEAR",
+                engine_off_confirmed=True,
+            )
+        except ClearCodesOutcomeUnknown as error:
+            assert "outcome is unknown" in str(error)
+        else:
+            raise AssertionError("A rejected clear request must not be reported as successful")
+    assert transport.requests == 1
 
 
 def test_adapter_candidate_has_device_and_label() -> None:

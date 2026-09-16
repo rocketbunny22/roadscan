@@ -15,7 +15,7 @@ from roadscan.transports.socketcan import SocketCanTransport
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="roadscan", description="Safe, read-only OBD-II scanner")
+    parser = argparse.ArgumentParser(prog="roadscan", description="Safety-focused OBD-II scanner")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("demo", help="Run a recorded diagnostic session")
     scan = commands.add_parser("scan", help="Scan through an ELM327 adapter or SocketCAN interface")

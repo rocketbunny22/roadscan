@@ -16,5 +16,7 @@ Before calling an adapter supported, record:
 |---|---|---|---|---|---|
 | OBDLink EX / undisclosed CAN vehicle | ELM327 serial, 115200 baud | Pass | PID/readiness pass; DTC/VIN parser fixes pending rerun | 20-byte VIN captured | Partial |
 
-Only generic read-only services are in scope. Do not test with a running vehicle,
-and do not use RoadScan to clear codes, actuate devices, or transmit arbitrary CAN.
+Generic read-only services are the normal test scope. Mode 04 clearing must be tested
+separately, on a safely parked vehicle with the engine off, only after saving any
+diagnostic information that must be retained. Never use RoadScan to actuate devices or
+transmit arbitrary CAN traffic.
