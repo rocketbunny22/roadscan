@@ -8,7 +8,7 @@ from threading import Event
 from roadscan.adapters import AdapterCandidate, discover_serial_adapters
 from roadscan.errors import ProtocolError, RoadScanError
 from roadscan.models import LiveValue, ScanResult
-from roadscan.protocol import PID_LABELS, decode_live_value, require_response
+from roadscan.protocol import PID_LABELS, decode_live_value, positive_responses
 from roadscan.service import DiagnosticService
 from roadscan.storage import DEFAULT_HISTORY_PATH, ScanHistory
 from roadscan.transports.base import ObdTransport
@@ -63,7 +63,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 self.failed.emit(str(error))
 
     class PollWorker(QObject):
-        value_received = Signal(object)
+        values_received = Signal(object)
         failed = Signal(str)
         stopped = Signal()
 
@@ -93,10 +93,18 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                             if self.stop_requested.is_set():
                                 break
                             try:
-                                response = require_response(
+                                responses = positive_responses(
                                     service.request(bytes((0x01, pid))), 0x01
                                 )
-                                self.value_received.emit(decode_live_value(pid, response))
+                                values = {
+                                    decode_live_value(pid, response)
+                                    for response in responses
+                                    if response[:2] == bytes((0x41, pid))
+                                }
+                                if values:
+                                    self.values_received.emit(
+                                        sorted(values, key=lambda value: str(value.value))
+                                    )
                             except ProtocolError:
                                 continue
                         self.stop_requested.wait(0.5)
@@ -113,7 +121,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.transport = transport
             self.active_transport: ObdTransport | None = None
             self.last_result: ScanResult | None = None
-            self.live_values: dict[str, LiveValue] = {}
+            self.live_values: dict[str, list[LiveValue]] = {}
             self.candidates: list[AdapterCandidate] = []
             self.worker: ScanWorker | None = None
             self.thread: QThread | None = None
@@ -229,7 +237,9 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
         @Slot(object)
         def scan_completed(self, result: ScanResult) -> None:
             self.last_result = result
-            self.live_values = {value.key: value for value in result.live_values}
+            self.live_values = {}
+            for value in result.live_values:
+                self.live_values.setdefault(value.key, []).append(value)
             self.render_result()
             self.status.setText("Scan complete. Saved to local history when available.")
             self.monitor_button.setEnabled(bool(result.live_values))
@@ -256,8 +266,8 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             self.poll_thread = QThread(self)
             self.poller.moveToThread(self.poll_thread)
             self.poll_thread.started.connect(self.poller.run)
-            self.poller.value_received.connect(
-                lambda value: self.worker_events.put(("live_value", value))
+            self.poller.values_received.connect(
+                lambda values: self.worker_events.put(("live_values", values))
             )
             self.poller.failed.connect(
                 lambda message: self.worker_events.put(("poll_failed", message))
@@ -286,7 +296,7 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 "scan_completed": self.scan_completed,
                 "scan_failed": lambda value: self.scan_failed(str(value)),
                 "scan_finished": lambda _: self.scan_finished(),
-                "live_value": self.live_value_received,
+                "live_values": self.live_values_received,
                 "poll_failed": lambda value: self.poll_failed(str(value)),
                 "poll_finished": lambda _: self.poll_finished(),
             }
@@ -298,8 +308,9 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
                 handlers[event](value)
 
         @Slot(object)
-        def live_value_received(self, value: LiveValue) -> None:
-            self.live_values[value.key] = value
+        def live_values_received(self, values: list[LiveValue]) -> None:
+            # Replace the complete PID sample so old readings do not accumulate.
+            self.live_values[values[0].key] = values
             self.render_result(monitoring=True)
 
         @Slot()
@@ -331,7 +342,8 @@ def run_gui(transport: ObdTransport | None, save_history: bool = True) -> int:
             lines.extend(["", "Live data (monitoring):" if monitoring else "Live data:"])
             lines.extend(
                 f"• {value.label}: {value.value} {value.unit or ''}"
-                for value in self.live_values.values()
+                for values in self.live_values.values()
+                for value in values
             )
             lines.append("\nTrouble codes:")
             lines.extend(
