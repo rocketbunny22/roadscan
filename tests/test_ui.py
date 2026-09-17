@@ -1,18 +1,25 @@
 import os
-from datetime import UTC, datetime
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ.pop("QT_QPA_PLATFORMTHEME", None)
 
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QTextEdit
+from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QTableWidget, QTextEdit
 
 from roadscan import ui
 from roadscan.demo import demo_transport
-from roadscan.models import DiagnosticTroubleCode, LiveValue, ScanResult
 from roadscan.storage import ScanHistory
 from roadscan.transports.replay import ReplayTransport
 from roadscan.ui import run_gui
+
+
+def dashboard_text(window) -> str:
+    table = window.live_table
+    lines = [window.vin_label.text()]
+    for row in range(table.rowCount()):
+        label, value, unit = (table.item(row, column).text() for column in range(3))
+        lines.append(f"{label}: {value} {unit}")
+    return "\n".join(lines)
 
 
 def test_demo_gui_completes_background_scan() -> None:
@@ -40,7 +47,7 @@ def test_demo_gui_completes_background_scan() -> None:
 
     def check_result() -> None:
         window = state["window"]
-        output = window.findChild(QTextEdit).toPlainText()
+        output = dashboard_text(window)
         buttons = window.findChildren(QPushButton)
         scan = next(
             button for button in buttons if button.text() in {"Run diagnostic scan", "Cancel scan"}
@@ -114,7 +121,7 @@ def test_gui_preserves_multiple_ecu_values_and_replaces_each_poll_sample() -> No
             timer.stop()
             window.close()
             return
-        output = window.findChild(QTextEdit).toPlainText()
+        output = dashboard_text(window)
         if phase == "start":
             window.scan_button.click()
             phase = "scan"
@@ -159,67 +166,71 @@ def test_gui_preserves_multiple_ecu_values_and_replaces_each_poll_sample() -> No
         assert "Vehicle speed: 60 km/h" in output
 
 
-def test_history_is_readable_and_can_return_to_current_view(tmp_path, monkeypatch) -> None:
+def test_dashboard_summary_codes_warnings_and_separate_history(monkeypatch, tmp_path) -> None:
+    from roadscan import ui
+    from roadscan.models import ReadinessStatus
+    from roadscan.service import DiagnosticService
+    from roadscan.storage import ScanHistory
+
     history_path = tmp_path / "scans.db"
-    result = ScanResult(
-        started_at=datetime(2026, 9, 16, 14, 30, tzinfo=UTC),
-        adapter_name="Saved ELM327",
-        vin="1HGCM82633A004352",
-        live_values=[LiveValue("rpm", "Engine RPM", 850.0, "rpm")],
-        trouble_codes=[DiagnosticTroubleCode("P0133", "stored", "Oxygen sensor response is slow")],
-        warnings=["Saved warning"],
-    )
-    ScanHistory(history_path).save(result)
     monkeypatch.setattr(ui, "DEFAULT_HISTORY_PATH", history_path)
+    transport = demo_transport()
+    with transport:
+        result = DiagnosticService(transport).scan()
+    result.readiness = ReadinessStatus(True, 1, "spark", ("Catalyst",))
+    result.warnings = ["Could not read pending DTCs"]
+    ScanHistory(history_path).save(result)
 
-    app = QApplication.instance() or QApplication([])
-    state: dict[str, object] = {}
-
-    def inspect_history() -> None:
+    def inspect_dashboard(app) -> int:
         window = next(
-            candidate
-            for candidate in app.topLevelWidgets()
-            if candidate.isVisible() and candidate.windowTitle().startswith("RoadScan")
+            widget
+            for widget in app.topLevelWidgets()
+            if widget.isVisible() and widget.windowTitle().startswith("RoadScan")
         )
-        history_button = next(
-            button for button in window.findChildren(QPushButton) if button.text() == "Show history"
-        )
-        history_button.click()
-        output = window.findChild(QTextEdit).toPlainText()
-        history_picker = next(
-            picker
-            for picker in window.findChildren(QComboBox)
-            if picker.accessibleName() == "Saved scan"
-        )
-        state["history_output"] = output
-        state["history_label"] = history_picker.currentText()
-        state["history_visible"] = history_picker.isVisible()
-        state["back_label"] = history_button.text()
-        history_button.click()
-        state["current_output"] = window.findChild(QTextEdit).toPlainText()
-        state["current_label"] = history_button.text()
-        window.close()
+        try:
+            assert window.live_table.rowCount() == 0
+            assert window.mil_label.text() == "Not checked"
+            window.scan_completed(result)
+            app.processEvents()
+            assert window.vin_label.text() == result.vin
+            assert window.mil_label.text() == "ON · Attention needed"
+            assert window.readiness_label.text() == "1 incomplete"
+            assert window.readiness_label.toolTip() == "Catalyst"
+            assert window.warnings.isVisible()
+            assert "Could not read pending DTCs" in window.warnings.text()
+            labels = [label.text() for label in window.findChildren(QLabel)]
+            assert "P0133  ·  Stored" in labels
+            assert "No trouble codes returned." not in labels
+            before = dashboard_text(window)
+            window.show_history()
+            app.processEvents()
+            dialog = window.findChild(QDialog)
+            assert dialog.isVisible()
+            assert dialog.findChild(QTableWidget).rowCount() == 1
+            details = dialog.findChild(QTextEdit).toPlainText()
+            assert "P0133 (stored)" in details
+            assert "Engine RPM: 1726.0 rpm" in details
+            assert '"adapter_name"' not in details
+            assert dashboard_text(window) == before
+            dialog.close()
+            result.trouble_codes = []
+            result.readiness = None
+            result.warnings = []
+            window.scan_completed(result)
+            app.processEvents()
+            assert window.mil_label.text() == "Unavailable"
+            assert window.readiness_label.text() == "Unavailable"
+            assert not window.warnings.isVisible()
+            labels = [label.text() for label in window.findChildren(QLabel) if label.isVisible()]
+            assert "No trouble codes returned." in labels
+            window.scan_failed("Adapter disconnected")
+            assert window.status.text() == "Adapter disconnected"
+        finally:
+            window.close()
+        return 0
 
-    QTimer.singleShot(0, inspect_history)
-    timeout = QTimer()
-    timeout.setSingleShot(True)
-    timeout.timeout.connect(app.quit)
-    timeout.start(2000)
-    try:
-        assert run_gui(demo_transport(), save_history=False) == 0
-    finally:
-        timeout.stop()
-
-    assert state["history_visible"] is True
-    assert state["back_label"] == "Back to current scan"
-    assert "Sep 16, 2026" in str(state["history_label"])
-    assert "1HGCM82633A004352" in str(state["history_label"])
-    assert "Adapter: Saved ELM327" in str(state["history_output"])
-    assert "Engine RPM: 850.0 rpm" in str(state["history_output"])
-    assert "P0133 (stored): Oxygen sensor response is slow" in str(state["history_output"])
-    assert '"adapter_name"' not in str(state["history_output"])
-    assert state["current_output"] == "No scan has been run in this session yet."
-    assert state["current_label"] == "Show history"
+    monkeypatch.setattr(QApplication, "exec", inspect_dashboard)
+    assert run_gui(transport, save_history=False) == 0
 
 
 def test_guarded_clear_saves_pre_and_post_scans_and_sends_once(tmp_path, monkeypatch) -> None:
@@ -278,7 +289,9 @@ def test_guarded_clear_saves_pre_and_post_scans_and_sends_once(tmp_path, monkeyp
             )
             phase = "clear"
         elif phase == "clear" and window.clear_thread is None:
-            state["output"] = window.output.toPlainText()
+            state["output"] = "\n".join(
+                label.text() for label in window.findChildren(QLabel) if label.isVisible()
+            )
             state["status"] = window.status.text()
             timer.stop()
             window.close()
