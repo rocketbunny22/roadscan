@@ -20,3 +20,16 @@ Generic read-only services are the normal test scope. Mode 04 clearing must be t
 separately, on a safely parked vehicle with the engine off, only after saving any
 diagnostic information that must be retained. Never use RoadScan to actuate devices or
 transmit arbitrary CAN traffic.
+
+## Blood build
+
+The results above refer to the original Python application. The native Blood
+build has been exercised on Linux x86-64 with a simulated 38400-baud ELM327
+pseudo-terminal, replay data and synthetic CAN frames. Serial initialization,
+read-only requests, multiple ECU values, DTC decoding and ISO-TP reassembly
+were checked without a vehicle. Physical adapter and bus validation are pending.
+
+The native Mode 04 workflow uses a simulated ELM327 on a pseudo-terminal.
+It has not been validated on a physical vehicle. Do not infer hardware support
+from a successful replay or a positive acknowledgement. See the
+[Mode 04 safety design](clearing.md) for the preconditions and stop conditions.

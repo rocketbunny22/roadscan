@@ -1,0 +1,514 @@
+namespace roadscan
+
+pub struct ProtocolError { pub message: str }
+
+@derive(std.Json)
+pub struct DiagnosticTroubleCode {
+    pub code: str
+    pub status: str
+    pub description: str
+}
+
+pub struct LiveValue {
+    pub key: str
+    pub label: str
+    pub value: str
+    pub unit: str
+    pub numeric: bool
+}
+
+@derive(std.Json)
+pub struct ReadinessStatus {
+    pub mil_on: bool
+    pub stored_dtc_count: u64
+    pub ignition_type: str
+    pub incomplete_monitors: Vec<str>
+}
+
+pub struct ScanResult {
+    pub started_at: str = ""
+    pub adapter_name: str = "Unknown adapter"
+    pub vin: Option<str> = .None
+    pub supported_pids: Vec<u64> = []
+    pub readiness: Option<ReadinessStatus> = .None
+    pub live_values: Vec<LiveValue> = []
+    pub trouble_codes: Vec<DiagnosticTroubleCode> = []
+    pub warnings: Vec<str> = []
+}
+
+pub fn hex_byte(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (n / 16) % 16
+    let lo = n % 16
+    "${digits[hi..hi+1]}${digits[lo..lo+1]}"
+}
+
+pub fn positive_responses(responses: Vec<Vec<u8>>, service: u64) -> Vec<Vec<u8>> fails { ProtocolError } {
+    let valid = [r.clone() for r in responses if r.len() > 0 && r[0].to_u64() == service + 0x40]
+    if valid.len() > 0 { return valid }
+    for r in responses {
+        if r.len() >= 3 && r[0] == 0x7f && r[1].to_u64() == service {
+            fail ProtocolError {
+                message: "OBD service 0x${hex_byte(service)} was rejected with NRC 0x${hex_byte(r[2].to_u64())}"
+            }
+        }
+    }
+    fail ProtocolError { message: "No positive response for OBD service 0x${hex_byte(service)}" }
+}
+
+pub fn decode_supported_pids(response: Vec<u8>, base_pid: u64) -> Vec<u64> fails { ProtocolError } {
+    if base_pid > 0xe0 || base_pid % 32 != 0 {
+        fail ProtocolError { message: "Supported-PID base must be a 0x20-aligned byte" }
+    }
+    if response.len() != 6 || response[0] != 0x41 || response[1].to_u64() != base_pid {
+        fail ProtocolError { message: "Invalid Mode 01 supported-PID response" }
+    }
+    let pids: Vec<u64> = []
+    for i in 0..32u64 {
+        if (response[2 + i / 8].to_u64() & (128 >> (i % 8))) != 0 {
+            pids.push(base_pid + i + 1)
+        }
+    }
+    pids
+}
+
+test "bitmaps and hex" {
+    assert hex_byte(0x01) == "01"
+    assert decode_supported_pids([0x41, 32, 0, 0, 0, 1], 32)?[0] == 64
+}
+
+pub fn decode_readiness_status(response: Vec<u8>) -> ReadinessStatus fails { ProtocolError } {
+    if response.len() < 6 || response[0] != 0x41 || response[1] != 1 {
+        fail ProtocolError { message: "Invalid Mode 01 monitor-status response" }
+    }
+    let a = response[2].to_u64()
+    let b = response[3].to_u64()
+    let c = response[4].to_u64()
+    let d = response[5].to_u64()
+    let compression = (b & 8) != 0
+    let primary = if compression {
+        ["Misfire", "Fuel system", "Components", "", "NMHC catalyst", "NOx/SCR", "", "Boost pressure"]
+    } else {
+        ["Misfire", "Fuel system", "Components", "", "Catalyst", "Heated catalyst",
+         "Evaporative system", "Secondary air system"]
+    }
+    let secondary: Vec<str> = if compression {
+        ["Exhaust-gas sensor", "PM filter", "EGR/VVT"]
+    } else {
+        ["A/C refrigerant", "Oxygen sensor", "Oxygen-sensor heater", "EGR/VVT"]
+    }
+    let monitors: Vec<str> = []
+    for i in 0..primary.len() {
+        if (b & c & (1 << i)) != 0 && primary[i] != "" {
+            monitors.push(primary[i].clone())
+        }
+    }
+    for i in 0..secondary.len() {
+        if (d & (d >> 4) & (1 << i)) != 0 {
+            monitors.push(secondary[i].clone())
+        }
+    }
+    ReadinessStatus {
+        mil_on: (a & 128) != 0
+        stored_dtc_count: a & 127
+        ignition_type: if compression { "compression" } else { "spark" }
+        incomplete_monitors: monitors
+    }
+}
+
+pub fn decode_dtcs(response: Vec<u8>, status: str) -> Vec<DiagnosticTroubleCode> fails { ProtocolError } {
+    if response.len() == 0 || (response[0] != 0x43 && response[0] != 0x47 && response[0] != 0x4a) {
+        fail ProtocolError { message: "Invalid diagnostic trouble code response" }
+    }
+    if response.len() % 2 == 0 && response[response.len()-1] != 0 {
+        fail ProtocolError { message: "Diagnostic trouble code response has an incomplete code" }
+    }
+    let result: Vec<DiagnosticTroubleCode> = []
+    for i in 0..(response.len() - 1) / 2 {
+        let first = response[2*i + 1].to_u64()
+        let second = response[2*i + 2].to_u64()
+        if first == 0 && second == 0 { continue }
+        let prefix = first >> 6
+        let systems = "PCBU"
+        let code = "${systems[prefix..prefix+1]}${hex_byte(first & 63)}${hex_byte(second)}"
+        result.push(DiagnosticTroubleCode {
+            code: code.clone()
+            status: status.clone()
+            description: describe_dtc(code)
+        })
+    }
+    result
+}
+
+pub fn describe_dtc(code: str) -> str {
+    match code {
+        "P0100" => "Mass or volume air flow circuit malfunction",
+        "P0101" => "Mass or volume air flow circuit range/performance problem",
+        "P0102" => "Mass or volume air flow circuit low input",
+        "P0103" => "Mass or volume air flow circuit high input",
+        "P0115" => "Engine coolant temperature circuit malfunction",
+        "P0116" => "Engine coolant temperature circuit range/performance problem",
+        "P0117" => "Engine coolant temperature circuit low input",
+        "P0118" => "Engine coolant temperature circuit high input",
+        "P0120" => "Throttle/pedal position sensor or switch A circuit malfunction",
+        "P0121" => "Throttle/pedal position sensor or switch A circuit range/performance problem",
+        "P0128" => "Coolant temperature below thermostat regulating temperature",
+        "P0130" => "Oxygen sensor circuit malfunction (Bank 1, Sensor 1)",
+        "P0131" => "Oxygen sensor circuit low voltage (Bank 1, Sensor 1)",
+        "P0132" => "Oxygen sensor circuit high voltage (Bank 1, Sensor 1)",
+        "P0133" => "Oxygen sensor circuit slow response (Bank 1, Sensor 1)",
+        "P0134" => "Oxygen sensor circuit no activity detected (Bank 1, Sensor 1)",
+        "P0140" => "Oxygen sensor circuit no activity detected (Bank 1, Sensor 2)",
+        "P0171" => "System too lean (Bank 1)",
+        "P0172" => "System too rich (Bank 1)",
+        "P0174" => "System too lean (Bank 2)",
+        "P0175" => "System too rich (Bank 2)",
+        "P0200" => "Injector circuit malfunction",
+        "P0217" => "Engine coolant over-temperature condition",
+        "P0300" => "Random/multiple cylinder misfire detected",
+        "P0301" => "Cylinder 1 misfire detected",
+        "P0302" => "Cylinder 2 misfire detected",
+        "P0303" => "Cylinder 3 misfire detected",
+        "P0304" => "Cylinder 4 misfire detected",
+        "P0325" => "Knock sensor 1 circuit malfunction (Bank 1 or single sensor)",
+        "P0335" => "Crankshaft position sensor A circuit malfunction",
+        "P0340" => "Camshaft position sensor A circuit malfunction (Bank 1 or single sensor)",
+        "P0401" => "Exhaust gas recirculation flow insufficient detected",
+        "P0402" => "Exhaust gas recirculation flow excessive detected",
+        "P0420" => "Catalyst system efficiency below threshold (Bank 1)",
+        "P0430" => "Catalyst system efficiency below threshold (Bank 2)",
+        "P0440" => "Evaporative emission system malfunction",
+        "P0441" => "Evaporative emission system incorrect purge flow",
+        "P0442" => "Evaporative emission system leak detected (small leak)",
+        "P0455" => "Evaporative emission system leak detected (gross leak)",
+        "P0500" => "Vehicle speed sensor malfunction",
+        "P0507" => "Idle control system RPM higher than expected",
+        "P0562" => "System voltage low",
+        "P0600" => "Serial communication link malfunction",
+        "P0700" => "Transmission control system malfunction request",
+        _ => {
+            let system = if code.starts_with("P") { "powertrain" }
+                else if code.starts_with("C") { "chassis" }
+                else if code.starts_with("B") { "body" }
+                else if code.starts_with("U") { "network/communication" }
+                else { "vehicle" }
+            if code.len() >= 2 && (code.byte(1) == 49 || code.byte(1) == 51) {
+                "Manufacturer-specific $system fault; consult the vehicle service information"
+            } else {
+                "Generic $system fault; a detailed description is not yet in the RoadScan catalog"
+            }
+        },
+    }
+}
+
+test "readiness" {
+    let status = decode_readiness_status([0x41, 1, 0x81, 5, 5, 0])?
+    assert status.mil_on && status.stored_dtc_count == 1
+    assert status.ignition_type == "spark"
+    assert std.text.join(status.incomplete_monitors, ",") == "Misfire,Components"
+}
+
+test "DTC padding and system prefixes" {
+    let codes = decode_dtcs([0x43, 0x01, 0x33, 0xda, 0x10, 0], "stored")?
+    assert codes[0].code == "P0133"
+    assert codes[0].description == "Oxygen sensor circuit slow response (Bank 1, Sensor 1)"
+    assert codes[1].code == "U1A10"
+    assert codes[1].description.starts_with("Manufacturer-specific network")
+    assert (try decode_dtcs([0x47, 1], "pending")).is_err()
+}
+
+pub fn decode_vin(response: Vec<u8>) -> str fails { ProtocolError } {
+    if response.len() < 3 || response[0] != 0x49 || response[1] != 2 {
+        fail ProtocolError { message: "Invalid Mode 09 VIN response" }
+    }
+    let start: u64 = 3
+    let end = response.len()
+    while start < end && (response[start] == 0 || response[start] == 32) { start += 1 }
+    while end > start && (response[end-1] == 0 || response[end-1] == 32) { end -= 1 }
+    if end - start != 17 { fail ProtocolError { message: "Vehicle returned an invalid VIN" } }
+    for i in start..end {
+        let c = response[i]
+        let digit = c >= 48 && c <= 57
+        let letter = (c >= 65 && c <= 90 && c != 73 && c != 79 && c != 81) ||
+            (c >= 97 && c <= 122)
+        if !digit && !letter { fail ProtocolError { message: "Vehicle returned an invalid VIN" } }
+    }
+    std.text.from_utf8(response.slice(start, end)) ?? ""
+}
+
+pub fn decode_vin_responses(responses: Vec<Vec<u8>>) -> str fails { ProtocolError } {
+    let fragments: Map<u8, Vec<u8>> = Map.new()
+    let broken = false
+    let invalid = false
+    for r in responses {
+        if r.len() < 2 || r[0] != 0x49 || r[1] != 2 { continue }
+        if r.len() >= 20 {
+            let vin = decode_vin(r) ?? ""
+            if vin != "" { return vin }
+            invalid = true
+        } else if r.len() < 4 || fragments.contains(r[2]) {
+            broken = true
+        } else {
+            fragments.insert(r[2], r.clone())
+        }
+    }
+    if broken || fragments.len() > 17 {
+        fail ProtocolError { message: "Vehicle returned incomplete VIN fragments" }
+    }
+    if fragments.len() == 0 {
+        if invalid { fail ProtocolError { message: "Vehicle returned an invalid VIN" } }
+        fail ProtocolError { message: "Vehicle did not return a VIN" }
+    }
+    let reply: Vec<u8> = [0x49, 2, 1]
+    for i in 1..=fragments.len() {
+        let .Some(part) = fragments.get_view(i.to_u8()) else {
+            fail ProtocolError { message: "Vehicle returned incomplete VIN fragments" }
+        }
+        for j in 3..part.len() { reply.push(part[j]) }
+    }
+    decode_vin(reply)?
+}
+
+test "VIN fragments in arbitrary order must form an unbroken sequence" {
+    let first: Vec<u8> = [0x49, 2, 1, 65, 65, 65, 65, 65, 65, 65, 65]
+    let last: Vec<u8> = [0x49, 2, 2, 66, 66, 66, 66, 66, 66, 66, 66, 66]
+    assert decode_vin_responses([last.clone(), first])? == "AAAAAAAABBBBBBBBB"
+    assert (try decode_vin_responses([last])).is_err()
+    assert (try decode_vin([0x49, 2, 1, 65, 65])).is_err()
+}
+
+// Fixed-point decimal strings preserve the exact scale when rendered as JSON or text.
+priv fn decimal_value(amount: i64, places: u64) -> str {
+    let sign = if amount < 0 { "-" } else { "" }
+    let abs = if amount < 0 { -amount } else { amount }
+    let digits = "$abs"
+    while digits.len() <= places { digits = "0$digits" }
+    let point = digits.len() - places
+    let end = digits.len()
+    while end > point + 1 && digits.byte(end-1) == 48 { end -= 1 }
+    "$sign${digits[0..point]}.${digits[point..end]}"
+}
+
+// Divide with half-to-even rounding as used by the original PID formulas.
+priv fn rounded_ratio(n: u64, d: u64) -> i64 {
+    let q = n / d
+    let twice = (n % d) * 2
+    if twice > d || (twice == d && q % 2 == 1) { return (q+1).to_i64() }
+    q.to_i64()
+}
+
+priv fn fuel_system(a: u64, b: u64) -> str {
+    let active: Vec<str> = []
+    let banks = [a, b]
+    for i in 0..2u64 {
+        let code = banks[i]
+        if code == 0 { continue }
+        let state = match code {
+            1 => "open loop (temperature)",
+            2 => "closed loop",
+            4 => "open loop (load/deceleration)",
+            8 => "open loop (fault)",
+            16 => "closed loop (fault)",
+            _ => "unknown 0x${hex_byte(code)}",
+        }
+        active.push("bank ${i+1}: $state")
+    }
+    if active.len() == 0 { return "Not reported" }
+    std.text.join(active, "; ")
+}
+
+priv fn oxygen_sensors(bits: u64) -> str {
+    let sensors: Vec<str> = []
+    for i in 0..8u64 {
+        if (bits & (1 << i)) != 0 { sensors.push("B${i/4+1}S${i%4+1}") }
+    }
+    if sensors.len() == 0 { return "None" }
+    std.text.join(sensors, ", ")
+}
+
+priv fn standard_name(code: u64) -> str {
+    match code {
+        1 => "OBD-II (CARB)",
+        2 => "OBD (EPA)",
+        3 => "OBD and OBD-II",
+        4 => "OBD-I",
+        5 => "Not OBD compliant",
+        6 => "EOBD",
+        7 => "EOBD and OBD-II",
+        8 => "EOBD and OBD",
+        9 => "EOBD, OBD, and OBD-II",
+        10 => "JOBD",
+        11 => "JOBD and OBD-II",
+        12 => "JOBD and EOBD",
+        13 => "JOBD, EOBD, and OBD-II",
+        21 => "World Wide Harmonized OBD",
+        _ => "Standard code 0x${hex_byte(code)}",
+    }
+}
+
+priv fn fuel_name(code: u64) -> str {
+    match code {
+        0 => "Not available",
+        1 => "Gasoline",
+        2 => "Methanol",
+        3 => "Ethanol",
+        4 => "Diesel",
+        5 => "LPG",
+        6 => "CNG",
+        7 => "Propane",
+        8 => "Electric",
+        _ => "Fuel type code 0x${hex_byte(code)}",
+    }
+}
+
+priv struct PidSpec {
+    priv key: str
+    priv label: str
+    priv unit: str
+    priv width: u64
+}
+
+priv fn spec(key: str, label: str, unit: str, width: u64) -> Option<PidSpec> {
+    .Some(PidSpec { key: key.clone(), label: label.clone(), unit: unit.clone(), width: width })
+}
+
+priv fn pid_spec(pid: u64) -> Option<PidSpec> {
+    match pid {
+        0x03 => spec("fuel_system_status", "Fuel-system status", "", 2),
+        0x04 => spec("engine_load", "Calculated engine load", "%", 1),
+        0x05 => spec("coolant_temp", "Coolant temperature", "°C", 1),
+        0x06 => spec("short_term_fuel_trim", "Short-term fuel trim bank 1", "%", 1),
+        0x07 => spec("long_term_fuel_trim", "Long-term fuel trim bank 1", "%", 1),
+        0x0b => spec("intake_pressure", "Intake manifold pressure", "kPa", 1),
+        0x0c => spec("rpm", "Engine RPM", "rpm", 2),
+        0x0d => spec("speed", "Vehicle speed", "km/h", 1),
+        0x0e => spec("timing_advance", "Timing advance", "°", 1),
+        0x0f => spec("intake_temp", "Intake-air temperature", "°C", 1),
+        0x10 => spec("maf", "Mass air flow", "g/s", 2),
+        0x11 => spec("throttle", "Throttle position", "%", 1),
+        0x13 => spec("oxygen_sensors", "Oxygen sensors present", "", 1),
+        0x1c => spec("obd_standard", "Supported OBD standard", "", 1),
+        0x1f => spec("engine_run_time", "Engine run time", "s", 2),
+        0x21 => spec("distance_with_mil", "Distance with MIL on", "km", 2),
+        0x2e => spec("evaporative_purge", "Commanded evaporative purge", "%", 1),
+        0x2f => spec("fuel_level", "Fuel level", "%", 1),
+        0x30 => spec("warmups_since_clear", "Warm-ups since codes cleared", "", 1),
+        0x31 => spec("distance_since_clear", "Distance since diagnostic information cleared", "km", 2),
+        0x33 => spec("barometric_pressure", "Barometric pressure", "kPa", 1),
+        0x3c => spec("catalyst_temp_b1s1", "Catalyst temperature bank 1 sensor 1", "°C", 2),
+        0x3e => spec("catalyst_temp_b1s2", "Catalyst temperature bank 1 sensor 2", "°C", 2),
+        0x42 => spec("module_voltage", "Control-module voltage", "V", 2),
+        0x43 => spec("absolute_load", "Absolute load", "%", 2),
+        0x44 => spec("commanded_equivalence_ratio", "Commanded equivalence ratio", "λ", 2),
+        0x45 => spec("relative_throttle", "Relative throttle position", "%", 1),
+        0x47 => spec("absolute_throttle_b", "Absolute throttle position B", "%", 1),
+        0x49 => spec("accelerator_pedal_d", "Accelerator pedal position D", "%", 1),
+        0x4a => spec("accelerator_pedal_e", "Accelerator pedal position E", "%", 1),
+        0x4c => spec("commanded_throttle", "Commanded throttle actuator", "%", 1),
+        0x4d => spec("time_with_mil", "Time with MIL on", "min", 2),
+        0x4e => spec("time_since_clear", "Time since codes cleared", "min", 2),
+        0x51 => spec("fuel_type", "Fuel type", "", 1),
+        0x53 => spec("absolute_evap_pressure", "Absolute evaporative-system pressure", "kPa", 2),
+        _ => .None,
+    }
+}
+
+pub fn pid_list() -> Vec<u64> {
+    [pid for pid in 0..256u64 if pid_spec(pid).is_some()]
+}
+
+pub fn decode_live_value(pid: u64, response: Vec<u8>) -> LiveValue fails { ProtocolError } {
+    let .Some(info) = pid_spec(pid) else {
+        fail ProtocolError { message: "No decoder is registered for PID 0x${hex_byte(pid)}" }
+    }
+    if response.len() < 2 + info.width || response[0] != 0x41 || response[1].to_u64() != pid {
+        fail ProtocolError { message: "Invalid Mode 01 response for PID 0x${hex_byte(pid)}" }
+    }
+    let a = response[2].to_u64()
+    let b = if info.width == 2 { response[3].to_u64() } else { 0 }
+    let word = a * 256 + b
+    let value = match pid {
+        0x03 => fuel_system(a, b),
+        0x04 | 0x11 | 0x2e | 0x2f | 0x45 | 0x47 | 0x49 | 0x4a | 0x4c =>
+            decimal_value(rounded_ratio(a * 1000, 255), 1),
+        0x05 | 0x0f => "${a.to_i64()-40}",
+        0x06 | 0x07 => decimal_value(rounded_ratio(a * 1000, 128) - 1000, 1),
+        0x0b | 0x0d | 0x30 | 0x33 => "$a",
+        0x0c => decimal_value(word.to_i64() * 25, 2),
+        0x0e => decimal_value(a.to_i64() * 5 - 640, 1),
+        0x10 => decimal_value(word.to_i64(), 2),
+        0x13 => oxygen_sensors(a),
+        0x1c => standard_name(a),
+        0x1f | 0x21 | 0x31 | 0x4d | 0x4e => "$word",
+        0x3c | 0x3e => decimal_value(word.to_i64() - 400, 1),
+        0x42 => decimal_value(word.to_i64(), 3),
+        0x43 => decimal_value(rounded_ratio(word * 1000, 255), 1),
+        0x44 => decimal_value(rounded_ratio(word * 1000, 32768), 3),
+        0x51 => fuel_name(a),
+        0x53 => decimal_value(word.to_i64() * 5, 3),
+        _ => fail ProtocolError { message: "Unsupported PID" },
+    }
+    LiveValue {
+        key: info.key.clone()
+        label: info.label.clone()
+        value: value
+        unit: info.unit.clone()
+        numeric: pid != 3 && pid != 0x13 && pid != 0x1c && pid != 0x51
+    }
+}
+
+test "common live values" {
+    assert decode_live_value(12, [0x41, 12, 0x1a, 0xf8])?.value == "1726.0"
+    assert decode_live_value(5, [0x41, 5, 90])?.value == "50"
+    assert decode_live_value(6, [0x41, 6, 128])?.value == "0.0"
+    assert decode_live_value(14, [0x41, 14, 128])?.value == "0.0"
+    assert decode_live_value(0x21, [0x41, 0x21, 0, 10])?.value == "10"
+    assert (try decode_live_value(12, [0x41, 12, 0])).is_err()
+    assert (try decode_live_value(12, [0x41, 13, 0, 0])).is_err()
+    assert pid_list().len() == 35
+}
+
+test "extended live values" {
+    assert decode_live_value(3, [0x41, 3, 2, 0])?.value == "bank 1: closed loop"
+    assert decode_live_value(0x13, [0x41, 0x13, 0x11])?.value == "B1S1, B2S1"
+    assert decode_live_value(0x1c, [0x41, 0x1c, 6])?.value == "EOBD"
+    assert decode_live_value(0x1f, [0x41, 0x1f, 0, 60])?.value == "60"
+    assert decode_live_value(0x30, [0x41, 0x30, 5])?.value == "5"
+    assert decode_live_value(0x3c, [0x41, 0x3c, 2, 0x94])?.value == "26.0"
+    assert decode_live_value(0x43, [0x41, 0x43, 0, 255])?.value == "100.0"
+    assert decode_live_value(0x44, [0x41, 0x44, 128, 0])?.value == "1.0"
+    assert decode_live_value(0x53, [0x41, 0x53, 7, 0xd0])?.value == "10.0"
+    assert decode_live_value(0x51, [0x41, 0x51, 1])?.value == "Gasoline"
+}
+
+test "fixed point preserves precision and handles negative values" {
+    assert decode_live_value(4, [0x41, 4, 128])?.value == "50.2"
+    assert decode_live_value(5, [0x41, 5, 0])?.value == "-40"
+    assert decode_live_value(6, [0x41, 6, 120])?.value == "-6.2"
+    assert decode_live_value(0x0e, [0x41, 0x0e, 127])?.value == "-0.5"
+    assert decode_live_value(0x42, [0x41, 0x42, 0, 1])?.value == "0.001"
+    for pid in pid_list() {
+        let value = decode_live_value(pid, [0x41, pid.to_u8(), 255, 255])?
+        assert value.value != ""
+        if value.numeric { assert (try std.num.parse_f64(value.value)).is_ok() }
+    }
+}
+
+test "positive responses take precedence over rejections and preserve order" {
+    let negative: Vec<u8> = [0x7f, 1, 0x12]
+    let replies = positive_responses([negative.clone(), [0x41, 1], [0x41, 2]], 1)?
+    assert replies.len() == 2 && replies[0][1] == 1 && replies[1][1] == 2
+    let error = try {
+        positive_responses([negative], 1)?
+        ""
+    } catch { ProtocolError { message } => message }
+    assert error.contains("NRC 0x12")
+}
+
+test "supported PID bitmap alignment, width and service are validated" {
+    let pids = decode_supported_pids([0x41, 0, 0x18, 0x18, 0x32, 0], 0)?
+    assert pids.contains(4) && pids.contains(5) && pids.contains(12) && pids.contains(13)
+    assert (try decode_supported_pids([0x41, 1, 0, 0, 0, 0], 1)).is_err()
+    assert (try decode_supported_pids([0x41, 0, 0, 0, 0], 0)).is_err()
+    assert (try decode_supported_pids([0x42, 0, 0, 0, 0, 0], 0)).is_err()
+}

@@ -1,0 +1,87 @@
+namespace roadscan
+
+extern service Database {
+    fn open(path: [u8]) -> i32 = "rs_open_db"
+    fn close() = "rs_close_db"
+    fn query(sql: [u8], param: [u8]) -> i32 = "rs_query"
+    fn step() -> i32 = "rs_step"
+    fn copy(failed: i32, mut data: [u8]) -> u64 = "rs_copy"
+    fn write_file(path: [u8], data: [u8]) -> i32 = "rs_write_file"
+}
+
+pub struct AppError { message: str }
+
+fn db_text(failed: i32) -> str needs { Database } fails { AppError } {
+    let data = std.bytes.Bytes.new()
+    let n = Database.copy(failed, mut data.slice_mut(0, 0))
+    data.resize(n, 0)
+    if Database.copy(failed, mut data.slice_mut(0, n)) != n {
+        fail AppError { message: "Could not read SQLite result" }
+    }
+    data.to_str() catch { std.Malformed { .. } => fail AppError { message: "Invalid UTF-8 in history" } }
+}
+
+fn db_error() -> AppError needs { Database } {
+    AppError { message: db_text(1) ?? "History unavailable" }
+}
+
+fn execute(sql: str, param: str) needs { Database } fails { AppError } {
+    if Database.query(sql, param) == 0 || Database.step() != 0 { fail db_error() }
+}
+
+fn history(payload: str, limit: u64) -> Vec<str> needs { Database, std.sys.Env, std.sys.Fs } fails { AppError } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
+        fail AppError { message: "HOME is unset" }
+    }
+    let dir = "$home/.local/share/roadscan"
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail AppError { message: "Cannot create $dir" }
+    }
+    if Database.open("$dir/scans.db") == 0 { fail db_error() }
+    defer Database.close()
+    execute("CREATE TABLE IF NOT EXISTS scans (id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, vin TEXT, payload TEXT NOT NULL)", "")?
+    if !payload.is_empty() {
+        execute(r"INSERT INTO scans (started_at, vin, payload) VALUES (json_extract(?1,'$.started_at'),json_extract(?1,'$.vin'),?1)", payload)?
+        return []
+    }
+    let sql = r"SELECT json_set(payload,'$.id',id,'$.started_at',started_at,'$.vin',vin) FROM scans ORDER BY id DESC"
+    if limit > 0 { sql.push(" LIMIT $limit") }
+    if Database.query(sql, "") == 0 { fail db_error() }
+    let rows: Vec<str> = []
+    loop {
+        let status = Database.step()
+        if status == 0 { break }
+        if status != 1 { fail db_error() }
+        rows.push(db_text(0)?)
+    }
+    rows
+}
+
+fn csv(rows: Vec<str>) -> str fails { std.json.Bad } {
+    let header = "id,started_at,vin,adapter_name,supported_pids,readiness,live_values,trouble_codes,warnings"
+    let fields = header.split(",")
+    let out = "$header\r\n"
+    for row in rows {
+        let record = std.json.Value.parse(row)?
+        let cells: Vec<str> = []
+        for key in fields {
+            let field = record.get(key) ?? std.json.Value.Null
+            let value = if key == "vin" && field.is_null() { "" } else {
+                field.as_str().unwrap_or(field.encode())
+            }
+            let escaped = value.replace("\"", "\"\"")
+            cells.push("\"$escaped\"")
+        }
+        out.push(std.text.join(cells, ","))
+        out.push("\r\n")
+    }
+    out
+}
+
+test "CSV quotes nested fields and keeps missing VIN empty" {
+    let text = csv(["""
+    {"id":1,"vin":null,"warnings":["one,two"]}
+    """] )?
+    assert text.contains("\"1\",\"null\",\"\"")
+    assert text.contains("[\"\"one,two\"\"]")
+}

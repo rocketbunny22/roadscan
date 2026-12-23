@@ -1,5 +1,158 @@
 # RoadScan
 
+RoadScan is a Linux OBD-II scanner written in Blood. It supports
+ELM327 USB serial adapters, standard 11-bit SocketCAN with ISO-TP, and a
+recorded demo. It reads supported PIDs, readiness, live data, VINs and stored,
+pending and permanent diagnostic codes. The dashboard also offers
+[guarded code clearing](#clear-emissions-codes). CLI scans remain read-only.
+
+![RoadScan dashboard with simulated readings and a stored code](docs/native-dashboard.png)
+
+## Install on Linux
+
+### Run the x86-64 AppImage
+
+If you have `RoadScan-native-x86_64.AppImage`, run these commands from its
+directory. Locally built images are in `dist/`. The image bundles Qt and
+SQLite. You do not need Python, Blood, or a vehicle to try the demo.
+
+```bash
+chmod +x RoadScan-native-x86_64.AppImage
+./RoadScan-native-x86_64.AppImage demo
+./RoadScan-native-x86_64.AppImage --demo
+```
+
+The first demo prints JSON with a recorded P0133 code. The second opens the
+dashboard. Click **Scan vehicle** to see the recording. **Clear codes** stays
+disabled in demo mode. If FUSE is unavailable, run
+`./RoadScan-native-x86_64.AppImage --appimage-extract-and-run --demo`.
+
+To keep the app on your PATH without replacing an existing Python installation,
+install the image under a separate name.
+
+```bash
+install -Dm755 RoadScan-native-x86_64.AppImage "$HOME/.local/bin/roadscan-native"
+export PATH="$HOME/.local/bin:$PATH"
+roadscan-native gui --demo
+```
+
+### Build from source
+
+Run the commands from the repository root. Install Clang 16+, a C++17 compiler,
+Make, pkg-config, Qt 6 Widgets and SQLite with JSON support. For Arch Linux use
+
+```bash
+sudo pacman -S --needed base-devel clang qt6-base sqlite curl python
+```
+
+For Ubuntu 24.04 use
+
+```bash
+sudo apt update
+sudo apt install build-essential clang pkg-config qt6-base-dev qt6-qpa-plugins libsqlite3-dev curl python3
+```
+
+Check `blood --version`. If [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
+is missing, download and review the official installer, then install the version
+used by CI. This selects the new toolchain for your user account.
+
+```bash
+installer="$(mktemp)"
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$installer"
+less "$installer"
+sh "$installer" --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+```
+
+Build the native bindings and executable together. Run the demo and tests
+before connecting a vehicle.
+
+```bash
+make -C native
+./native/roadscan demo
+./native/roadscan gui --demo
+make -C native test
+```
+
+The executable has no Python dependency. Tests use Python 3.11+ to simulate a
+serial adapter and run CLI checks. Qt tests run offscreen. Blood implements
+diagnostics, transport state, history, exports and dashboard logic. C and C++
+bind Linux I/O, SQLite and Qt. Rebuild with Make after editing bindings.
+
+## Scan and review history
+
+Only connect to a safely parked vehicle. Use normal device permissions.
+RoadScan does not configure the CAN interface. Launch `gui` without arguments
+for verified USB adapter discovery or choose a transport explicitly.
+
+```bash
+./native/roadscan gui
+./native/roadscan gui --can-channel can0
+./native/roadscan scan --serial-port /dev/ttyUSB0 --baud 38400
+./native/roadscan scan --can-channel can0
+./native/roadscan history --limit 20
+./native/roadscan export --format csv --output scans.csv
+./native/roadscan export --format json --output scans.json
+```
+
+The default serial speed is 38400 baud. Discovery also tries 115200 and 9600.
+The dashboard runs discovery, scans and monitoring in child processes.
+Real scans use the existing SQLite database at `~/.local/share/roadscan/scans.db`.
+Demo scans and monitoring do not write history. Exports may contain VINs.
+See [hardware validation](docs/compatibility.md) for the current test scope.
+
+## Clear emissions codes
+
+**Only use this after recording the information you need.** Mode 04 can erase
+stored and pending emissions codes, freeze frames and monitor results across
+multiple controllers. It resets inspection readiness and cannot repair faults.
+See the [Snap-on service mode guide](https://www.snapon.com/DiagnosticsManuals/SolusPlus%20AU/Content/Common/SMX_Scanner/OBDII%20Service%20Modes.htm).
+[Permanent codes](https://www.bar.ca.gov/obd-test-reference) remain until the
+vehicle verifies the fault has been resolved.
+
+1. Park safely, switch the engine off and keep the ignition on. Open the
+   dashboard with a real adapter and click **Scan vehicle**.
+2. Review the VIN and codes. Stop live monitoring. **Clear codes** requires
+   a VIN and at least one stored or pending code.
+3. Select **Clear codes**, check the vehicle and adapter in the dialog,
+   tick the parked/engine-off confirmation and type exactly `CLEAR`.
+   Select **Cancel** to leave without sending the command.
+4. Keep the vehicle stationary with the engine off until verification ends.
+   RoadScan saves a fresh snapshot, checks identity and requires zero RPM and
+   speed. Missing data, scan warnings or a failed save block the request.
+5. Review the status and history. RoadScan sends at most one request and saves
+   a verification scan after acknowledgement. If the outcome is unknown,
+   run a fresh scan. Do not repeat the request automatically.
+
+The snapshot cannot restore erased records. See the [safety design](docs/clearing.md)
+and [hardware validation notes](docs/compatibility.md).
+
+## Build a Linux AppImage
+
+With qmake6 and appimagetool available, run the following commands from the
+repository root. The tool may download its Linux runtime during packaging.
+For an offline build, set `APPIMAGE_RUNTIME` to a local runtime file for the
+target architecture.
+
+```bash
+APPIMAGETOOL=/path/to/appimagetool ./packaging/build-native-appimage.sh
+./dist/RoadScan-native-x86_64.AppImage --demo
+./dist/RoadScan-native-x86_64.AppImage demo
+```
+
+The first launch command opens the dashboard. The second prints JSON.
+The image bundles Qt and SQLite and uses host Linux graphics and system
+libraries. Build on the oldest distribution you intend to support.
+
+## Original Python application
+
+The original implementation remains available for comparison. The instructions
+below apply only to that version, including its guarded code-clearing feature.
+
+<details>
+<summary>Python setup, safety model and packaging</summary>
+
 RoadScan is a safety-focused, Linux-first desktop OBD-II scanner. Normal diagnostics
 are read-only and cover generic emissions data, VINs, and diagnostic trouble codes.
 The desktop app also offers a separately guarded Mode 04 workflow for clearing
@@ -99,3 +252,5 @@ modify your development environment. Its pip step needs network access the first
 
 1. Validate ELM327 and SocketCAN against real hardware and add captures from several vehicle makes.
 2. Package with AppImage and publish the adapter compatibility matrix (see `docs/compatibility.md`).
+
+</details>

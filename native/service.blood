@@ -1,0 +1,312 @@
+namespace roadscan
+
+// Enforce request shape as well as service before dispatching to any adapter.
+pub fn allowed(payload: Vec<u8>) -> bool {
+    if payload.is_empty() { return false }
+    match payload[0] {
+        0x01 => payload.len() == 2,
+        0x03 | 0x07 | 0x0a => payload.len() == 1,
+        0x09 => payload.len() == 2 && payload[1] == 2,
+        _ => false,
+    }
+}
+
+pub struct Recording {
+    pub request: Vec<u8>,
+    pub responses: Vec<Vec<u8>>,
+}
+
+pub fn replay_request(records: Vec<Recording>, payload: Vec<u8>) -> Vec<Vec<u8>> {
+    for record in records {
+        if record.request == payload { return record.responses.clone() }
+    }
+    []
+}
+
+pub fn demo_recordings() -> Vec<Recording> {
+    [
+        Recording { request: [0x01, 0x00], responses: [[0x41, 0x00, 0x98, 0x18, 0x32, 0x00]] },
+        Recording { request: [0x01, 0x01], responses: [[0x41, 0x01, 0x00, 0x00, 0x00, 0x00]] },
+        Recording { request: [0x01, 0x04], responses: [[0x41, 0x04, 0x80]] },
+        Recording { request: [0x01, 0x05], responses: [[0x41, 0x05, 0x5a]] },
+        Recording { request: [0x01, 0x0b], responses: [[0x41, 0x0b, 0x2d]] },
+        Recording { request: [0x01, 0x0c], responses: [[0x41, 0x0c, 0x1a, 0xf8]] },
+        Recording { request: [0x01, 0x0d], responses: [[0x41, 0x0d, 0x3c]] },
+        Recording { request: [0x01, 0x0f], responses: [[0x41, 0x0f, 0x46]] },
+        Recording { request: [0x01, 0x10], responses: [[0x41, 0x10, 0x01, 0xf4]] },
+        Recording { request: [0x01, 0x11], responses: [[0x41, 0x11, 0x40]] },
+        Recording { request: [0x01, 0x13], responses: [[0x41, 0x13, 0x11]] },
+        Recording { request: [0x01, 0x2f], responses: [[0x41, 0x2f, 0xc0]] },
+        Recording { request: [0x01, 0x42], responses: [[0x41, 0x42, 0x31, 0x50]] },
+        Recording { request: [0x03], responses: [[0x43, 0x01, 0x33, 0x00, 0x00]] },
+        Recording { request: [0x07], responses: [[0x47, 0x00, 0x00]] },
+        Recording { request: [0x0a], responses: [[0x4a, 0x00, 0x00]] },
+        Recording {
+            request: [0x09, 0x02],
+            responses: [[
+                0x49, 0x02, 0x01, 0x31, 0x48, 0x47, 0x43, 0x4d, 0x38, 0x32,
+                0x36, 0x33, 0x33, 0x41, 0x30, 0x30, 0x34, 0x33, 0x35, 0x32,
+            ]],
+        },
+    ]
+}
+
+priv fn query_pid(mut transport: Transport, pid: u64) -> Vec<Vec<u8>>
+    needs { Hardware } fails { TransportError, ProtocolError } {
+    if pid > 255 { fail ProtocolError { message: "A PID must fit in one byte" } }
+    let responses = transport.request([1, pid.to_u8()])?
+    let positive = positive_responses(responses, 1)?
+    let matching: Vec<Vec<u8>> = []
+    for response in move positive {
+        if response.len() >= 2 && response[1].to_u64() == pid {
+            matching.push(move response)
+        }
+    }
+    if matching.is_empty() {
+        fail ProtocolError { message: "No Mode 01 response for PID 0x${hex_byte(pid)}" }
+    }
+    matching
+}
+
+priv fn discover_pids(mut transport: Transport, mut supported: Vec<u64>)
+    needs { Hardware } fails { TransportError, ProtocolError } {
+    let base: u64 = 0
+    while base <= 0xe0 {
+        let range: Vec<u64> = []
+        for response in query_pid(mut transport, base)? {
+            for pid in decode_supported_pids(response, base)? {
+                if !range.contains(pid) { range.push(pid) }
+            }
+        }
+        range.sort()
+        for pid in range { supported.push(pid) }
+        base += 0x20
+        if !range.contains(base) { break }
+    }
+}
+
+priv fn read_readiness(mut transport: Transport) -> ReadinessStatus
+    needs { Hardware } fails { TransportError, ProtocolError } {
+    let responses = query_pid(mut transport, 1)?
+    let merged = decode_readiness_status(responses[0])?
+    for i in 1..responses.len() {
+        let status = decode_readiness_status(responses[i])?
+        merged.mil_on = merged.mil_on || status.mil_on
+        merged.stored_dtc_count = std.num.max(merged.stored_dtc_count, status.stored_dtc_count)
+        if merged.ignition_type != status.ignition_type { merged.ignition_type = "mixed" }
+        for monitor in status.incomplete_monitors {
+            if !merged.incomplete_monitors.contains(monitor) {
+                merged.incomplete_monitors.push(monitor.clone())
+            }
+        }
+    }
+    merged
+}
+
+pub fn read_live(mut transport: Transport, pid: u64) -> Vec<LiveValue>
+    needs { Hardware } fails { TransportError, ProtocolError } {
+    let values: Vec<LiveValue> = []
+    let seen: Vec<str> = []
+    for response in query_pid(mut transport, pid)? {
+        let value = decode_live_value(pid, response)?
+        if !seen.contains(value.value) {
+            seen.push(value.value.clone())
+            values.push(move value)
+        }
+    }
+    values.sort_by_key { item => item.value.clone() }
+    values
+}
+
+pub fn poll_live(mut transport: Transport, supported_pids: Vec<u64>) -> Vec<LiveValue>
+    needs { Hardware } fails { TransportError } {
+    let readings: Vec<LiveValue> = []
+    let attempted = false
+    for pid in pid_list() {
+        if !supported_pids.is_empty() && !supported_pids.contains(pid) { continue }
+        attempted = true
+        let values = read_live(mut transport, pid) catch {
+            ProtocolError { .. } => continue,
+            TransportError { message } => fail TransportError { message },
+        }
+        for value in move values { readings.push(move value) }
+    }
+    if !attempted {
+        fail TransportError { message: "The vehicle does not advertise a supported live-data PID" }
+    }
+    readings
+}
+
+pub fn scan(mut transport: Transport, started_at: str) -> ScanResult needs { Hardware } {
+    let result = ScanResult {
+        started_at: started_at.clone(),
+        adapter_name: transport.name.clone(),
+    }
+    discover_pids(mut transport, mut result.supported_pids) catch {
+        ProtocolError { message } | TransportError { message } =>
+            result.warnings.push("Could not determine supported PIDs: $message"),
+    }
+    if result.supported_pids.is_empty() || result.supported_pids.contains(1) {
+        try {
+            result.readiness = .Some(read_readiness(mut transport)?)
+        } catch {
+            ProtocolError { message } | TransportError { message } =>
+                result.warnings.push("Could not read readiness monitors: $message"),
+        }
+    }
+    for pid in pid_list() {
+        if !result.supported_pids.is_empty() && !result.supported_pids.contains(pid) { continue }
+        try {
+            let values = read_live(mut transport, pid)?
+            for value in move values { result.live_values.push(move value) }
+        } catch {
+            ProtocolError { message } | TransportError { message } =>
+                result.warnings.push("PID 0x${hex_byte(pid)}: $message"),
+        }
+    }
+    let modes: Vec<(u8, str)> = [(3, "stored"), (7, "pending"), (10, "permanent")]
+    for mode in modes {
+        let status = mode.1
+        try {
+            let responses = transport.request([mode.0])?
+            for response in positive_responses(responses, mode.0.to_u64())? {
+                let codes = decode_dtcs(response, status)?
+                for code in move codes { result.trouble_codes.push(move code) }
+            }
+        } catch {
+            ProtocolError { message } | TransportError { message } =>
+                result.warnings.push("Could not read $status DTCs: $message"),
+        }
+    }
+    try {
+        let responses = transport.request([9, 2])?
+        result.vin = .Some(decode_vin_responses(positive_responses(responses, 9)?)?)
+    } catch {
+        ProtocolError { message } | TransportError { message } =>
+            result.warnings.push("Could not read VIN: $message"),
+    }
+    result
+}
+
+test "only supported request shapes pass the diagnostic gate" {
+    assert !allowed([])
+    assert !allowed([4])
+    assert !allowed([4, 0])
+    assert !allowed([1])
+    assert !allowed([3, 1])
+    assert !allowed([9, 3])
+    assert !allowed([0x14])
+    assert allowed([1, 4])
+    assert allowed([9, 2])
+}
+
+test "demo scan and monitoring agree" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        t.connect()?
+        let result = scan(mut t, "demo")
+        assert result.warnings.is_empty()
+        assert result.vin is .Some(_)
+        assert result.trouble_codes[0].code == "P0133"
+        let values = poll_live(mut t, result.supported_pids)?
+        assert values.len() == result.live_values.len()
+        assert !values.is_empty()
+        t.close()
+    }
+}
+
+test "follow bitmap chain across later PID ranges" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        t.replay = [
+            Recording { request: [1, 0], responses: [[0x41, 0, 0, 0, 0, 1]] },
+            Recording { request: [1, 0x20], responses: [[0x41, 0x20, 0, 0, 0, 1]] },
+            Recording { request: [1, 0x40], responses: [[0x41, 0x40, 0x40, 0, 0, 0]] },
+            Recording { request: [1, 0x42], responses: [[0x41, 0x42, 0x31, 0x50]] },
+        ]
+        t.connect()?
+        let result = scan(mut t, "demo")
+        t.close()
+        let expected: Vec<u64> = [0x20, 0x40, 0x42]
+        assert result.supported_pids == expected
+        assert result.live_values.len() == 1
+        assert result.live_values[0].key == "module_voltage"
+        assert result.live_values[0].value == "12.624"
+        // Missing DTC and VIN replies must not erase the available data.
+        assert result.warnings.len() == 4
+    }
+}
+
+test "merge supported PIDs and readiness, preserve distinct live readings and trouble codes" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        t.replay = [
+            Recording {
+                request: [1, 0],
+                responses: [[0x41, 0, 0x80, 0, 0, 0], [0x41, 0, 0, 0x10, 0, 0]],
+            },
+            Recording {
+                request: [1, 1],
+                responses: [[0x41, 1, 1, 1, 1, 0], [0x41, 1, 0x82, 11, 3, 0]],
+            },
+            Recording {
+                request: [1, 12],
+                responses: [
+                    [0x41, 12, 0x1b, 0], [0x41, 12, 0x1a, 0xf8], [0x41, 12, 0x1b, 0],
+                ],
+            },
+            Recording { request: [3], responses: [[0x43, 1, 0x33], [0x43, 3, 0]] },
+        ]
+        t.connect()?
+        let result = scan(mut t, "demo")
+        t.close()
+        let expected: Vec<u64> = [1, 12]
+        assert result.supported_pids == expected
+        assert result.live_values.len() == 2
+        assert result.live_values[0].value.starts_with("1726")
+        assert result.live_values[1].value.starts_with("1728")
+        assert result.trouble_codes.len() == 2
+        assert result.trouble_codes[0].code == "P0133"
+        assert result.trouble_codes[1].code == "P0300"
+        assert result.readiness.is_some()
+        if result.readiness is .Some(status) {
+            assert status.mil_on && status.stored_dtc_count == 2
+            assert status.ignition_type == "mixed"
+            let monitors: Vec<str> = ["Misfire", "Fuel system"]
+            assert status.incomplete_monitors == monitors
+        }
+    }
+}
+
+test "live monitoring skips a malformed PID and stops on transport failure" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        t.replay = [
+            Recording { request: [1, 12], responses: [[0x41, 12]] },
+            Recording { request: [1, 13], responses: [[0x41, 13, 60]] },
+        ]
+        t.connect()?
+        let readings = poll_live(mut t, [12, 13])?
+        assert readings.len() == 1
+        assert readings[0].key == "speed"
+        assert (try poll_live(mut t, [1])).is_err()
+        t.close()
+        assert (try poll_live(mut t, [13])).is_err()
+    }
+}
+
+test "a rejected bitmap falls back to individual PID queries and preserves the warning" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        t.replay = [
+            Recording { request: [1, 0], responses: [[0x7f, 1, 0x11]] },
+            Recording { request: [1, 13], responses: [[0x41, 13, 60]] },
+        ]
+        t.connect()?
+        let result = scan(mut t, "demo")
+        t.close()
+        assert result.warnings[0].contains("NRC 0x11")
+        assert result.live_values.len() == 1
+        assert result.live_values[0].key == "speed"
+    }
+}

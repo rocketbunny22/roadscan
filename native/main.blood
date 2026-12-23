@@ -1,0 +1,182 @@
+namespace roadscan
+
+pub struct Options {
+    command: str
+    kind: str = ""
+    device: str = ""
+    baud: u64 = 38400
+    limit: u64 = 20
+    format: str = "json"
+    output: str = ""
+    pids: Vec<u64> = []
+}
+
+fn usage() -> str {
+    """
+    RoadScan · OBD-II diagnostics (guarded code clearing in the dashboard only)
+      roadscan demo
+      roadscan scan (--serial-port DEVICE | --can-channel CHANNEL)
+      roadscan gui [--demo | --serial-port DEVICE | --can-channel CHANNEL]
+      roadscan history [--limit COUNT]
+      roadscan export [--format json|csv] --output FILE
+    """
+}
+
+fn parse_options(args: Vec<str>) -> Options fails { AppError } {
+    if args.is_empty() { fail AppError { message: usage() } }
+    let command = args[0]
+    let options = Options { command: command.clone() }
+    if command == "_discover" && args.len() == 1 { return options }
+    if command == "demo" { options.kind = "demo" }
+    if command != "demo" && command != "gui" && command != "scan" &&
+        command != "export" && command != "history" && command != "_monitor" {
+        fail AppError { message: usage() }
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        let value = if flag == "--demo" { "" } else {
+            if i == args.len() || args[i].is_empty() || args[i].starts_with("--") {
+                fail AppError { message: "Expected a value for $flag" }
+            }
+            i += 1
+            args[i - 1].clone()
+        }
+        if command == "history" && flag == "--limit" {
+            options.limit = std.num.parse_u64(value) ?? 0
+            if options.limit == 0 || options.limit > 9223372036854775807 {
+                fail AppError { message: "History limit must be positive" }
+            }
+        } else if command == "export" && flag == "--output" {
+            options.output = value
+        } else if command == "export" && flag == "--format" && (value == "csv" || value == "json") {
+            options.format = value
+        } else if options.kind == "serial" && flag == "--baud" {
+            options.baud = std.num.parse_u64(value) ?? 0
+            if options.baud != 38400 && options.baud != 115200 && options.baud != 9600 {
+                fail AppError { message: "Unsupported baud rate" }
+            }
+        } else if command == "_monitor" && flag == "--pids" {
+            options.pids = std.json.decode<Vec<u64>>(value) catch {
+                std.json.Bad { .. } => fail AppError { message: "Invalid PID list" }
+            }
+        } else if (command == "gui" || command == "scan" || command == "_monitor") &&
+            options.kind.is_empty() && (flag == "--serial-port" || flag == "--can-channel" ||
+            (command != "scan" && flag == "--demo")) {
+            options.kind = match flag {
+                "--serial-port" => "serial",
+                "--can-channel" => "can",
+                _ => "demo",
+            }
+            options.device = value
+        } else {
+            fail AppError { message: "Invalid or conflicting option $flag" }
+        }
+    }
+    if ((command == "scan" || command == "_monitor") && options.kind.is_empty()) ||
+        (command == "export" && options.output.is_empty()) {
+        fail AppError { message: usage() }
+    }
+    options
+}
+
+fn live_json(values: Vec<LiveValue>) -> str {
+    let entries: Vec<str> = []
+    for item in values {
+        let key = std.json.encode(item.key)
+        let label = std.json.encode(item.label)
+        let value = if item.numeric { item.value.clone() } else { std.json.encode(item.value) }
+        let unit = if item.unit.is_empty() { "null" } else { std.json.encode(item.unit) }
+        entries.push("{\"key\":$key,\"label\":$label,\"value\":$value,\"unit\":$unit}")
+    }
+    let body = std.text.join(entries, ",")
+    "[$body]"
+}
+
+fn scan_json(result: ScanResult) -> str {
+    let time = std.json.encode(result.started_at)
+    let name = std.json.encode(result.adapter_name)
+    let vin = std.json.encode(result.vin)
+    let pids = std.json.encode(result.supported_pids)
+    let readiness = std.json.encode(result.readiness)
+    let live = live_json(result.live_values)
+    let codes = std.json.encode(result.trouble_codes)
+    let warnings = std.json.encode(result.warnings)
+    let text = "{\"started_at\":$time,\"adapter_name\":$name,\"vin\":$vin,\"supported_pids\":$pids,"
+    text.push("\"readiness\":$readiness,\"live_values\":$live,\"trouble_codes\":$codes,\"warnings\":$warnings}")
+    text
+}
+
+fn print_line(line: str) needs { std.sys.Stdio } fails { AppError } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => fail AppError { message: "Could not write output" }
+    }
+}
+
+fn run_cli(opts: Options) needs { Hardware, Database, Window, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    if opts.command == "_discover" { print_line(std.json.encode(discover()))?; return }
+    if opts.command == "gui" { dashboard(opts); return }
+    if opts.command == "history" || opts.command == "export" {
+        let listing = opts.command == "history"
+        let rows = history("", if listing { opts.limit } else { 0 })?
+        let body = std.text.join(rows, ",")
+        let output = try {
+            if opts.format == "csv" { csv(rows)? } else { std.json.format_pretty("[$body]")? }
+        } catch { std.json.Bad { .. } => fail AppError { message: "Invalid scan history" } }
+        if listing { print_line(output)?; return }
+        if Database.write_file(opts.output, output) == 0 { fail db_error() }
+        print_line("Exported ${rows.len()} scans to ${opts.output}")?
+        return
+    }
+    let transport = Transport.new(opts.kind, opts.device, opts.baud)
+    transport.connect() catch { TransportError { message } => fail AppError { message: message } }
+    defer transport.close()
+    if opts.command == "_monitor" {
+        while true {
+            let values = poll_live(mut transport, opts.pids) catch {
+                TransportError { message } => fail AppError { message: message }
+            }
+            print_line(live_json(values))?
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
+    }
+    let result = scan(mut transport, std.time.format_rfc3339(std.sys.Clock.wall()))
+    let data = scan_json(result)
+    if opts.kind != "demo" {
+        let _ = history(data, 0) catch {
+            AppError { message } => {
+                std.sys.Stdio.eprintln("Warning: could not save local scan history: $message")
+                Vec.new<str>()
+            }
+        }
+    }
+    print_line(std.json.format_pretty(data) ?? data)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    provide { Hardware, Database, Window } {
+        try {
+            if args.contains("--help") || args.contains("-h") {
+                print_line(usage())?
+            } else {
+                run_cli(parse_options(args)?)?
+            }
+            0
+        } catch {
+            AppError { message } => {
+                std.sys.Stdio.eprintln("roadscan: $message")
+                2
+            }
+        }
+    }
+}
+
+test "invalid options cannot select a transport" {
+    let cases: Vec<Vec<str>> = [["clear"], ["scan", "--clear"], ["scan"], ["scan", "--demo"], ["gui", "--demo", "--serial-port", "tty"], ["history", "--limit", "0"], ["export"]]
+    for args in cases {
+        assert (try parse_options(args)).is_err()
+    }
+    assert parse_options(["scan", "--can-channel", "can0"])?.kind == "can"
+}

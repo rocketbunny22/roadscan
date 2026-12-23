@@ -1,0 +1,467 @@
+namespace roadscan
+
+pub struct TransportError { pub message: str }
+
+priv struct ElmMessage {
+    declared: Option<u64> = .None
+    next: u64 = 0
+    data: Vec<u8> = []
+}
+
+priv fn ElmMessage.finish(mut msg: ElmMessage, mut replies: Vec<Vec<u8>>) fails { TransportError } {
+    if msg.declared is .Some(n) {
+        if msg.data.len() != n || n == 0 {
+            let actual = msg.data.len()
+            fail TransportError { message: "Indexed response declared $n bytes but returned $actual" }
+        }
+    }
+    if !msg.data.is_empty() {
+        replies.push(std.mem.take(mut msg.data))
+    }
+    msg.next = 0
+    msg.declared = .None
+}
+
+priv fn elm_digit(b: u8) -> u64 fails { TransportError } {
+    if b >= 48 && b <= 57 { return b.to_u64() - 48 }
+    if b >= 65 && b <= 70 { return b.to_u64() - 55 }
+    fail TransportError { message: "Invalid hex digit in adapter response" }
+}
+
+priv fn elm_bytes(line: str) -> Vec<u8> fails { TransportError } {
+    if line.is_empty() || line.len() % 2 != 0 {
+        fail TransportError { message: "Malformed adapter response" }
+    }
+    std.text.from_hex(line) catch {
+        std.Malformed { .. } => fail TransportError { message: "Malformed adapter response" }
+    }
+}
+
+// With headers off, each ordinary line is a separate ECU response. An optional
+// three-digit length precedes indexed fragments of one larger response.
+priv fn parse_elm(raw: str) -> Vec<Vec<u8>> fails { TransportError } {
+    let lines = std.text.ascii_upper_str(raw).replace("\r", "\n")
+    let cleaned = lines.replace(" ", "").replace("\t", "")
+    let msg = ElmMessage {}
+    let replies: Vec<Vec<u8>> = []
+    for line in cleaned.replace("SEARCHING...", "").replace("SEARCHING", "").lines() {
+        if line.is_empty() || line == "NODATA" { continue }
+        let letters = line.replace(".", "")
+        for status in [
+            "STOPPED", "UNABLETOCONNECT", "BUSINITERROR", "CANERROR",
+            "BUFFERFULL", "DATAERROR", "LVRESET",
+        ] {
+            if letters.contains(status) {
+                fail TransportError { message: "Adapter reported $status" }
+            }
+        }
+        if line.len() >= 2 && line.byte(1) == 58 {
+            let index = elm_digit(line.byte(0))?
+            if index == 0 && msg.next != 0 { msg.finish(mut replies)? }
+            if index != msg.next {
+                fail TransportError { message: "Out-of-order indexed adapter response" }
+            }
+            for b in elm_bytes(line[2..line.len()])? { msg.data.push(b) }
+            msg.next = (index + 1) % 16
+        } else {
+            msg.finish(mut replies)?
+            if line.len() == 3 {
+                let high = elm_digit(line.byte(0))? * 256
+                let n = high + elm_digit(line.byte(1))? * 16 + elm_digit(line.byte(2))?
+                msg.declared = .Some(n)
+            } else {
+                replies.push(elm_bytes(line)?)
+            }
+        }
+    }
+    msg.finish(mut replies)?
+    replies
+}
+
+test "ELM keeps multiple ECUs, lengths and indexed fragments distinct" {
+    let replies = parse_elm("SEARCHING...\r41 0c 1A F8\r410c1b00\r")?
+    assert replies.len() == 2
+    assert replies[0] == [65, 12, 26, 248]
+    assert replies[1] == [65, 12, 27, 0]
+    assert parse_elm("NO DATA\r")?.is_empty()
+    let indexed = parse_elm("006\r0: 49 02 01 31\r1: 32 33\r")?
+    assert indexed[0] == [73, 2, 1, 49, 50, 51]
+    for bad in ["STOPPED", "41 0C 1AF", "GARBAGE", "014", "014\r0: 490201", "0: AB\r2: CD"] {
+        assert (try parse_elm(bad)).is_err()
+    }
+}
+
+pub extern service Hardware {
+    fn clear_serial(fd: i32, mut out: [u8]) -> i32 = "rs_clear_serial"
+    fn clear_can(fd: i32) -> i32 = "rs_clear_can"
+    fn millis() -> u64 = "rs_millis"
+    fn close(fd: i32) = "rs_io_close"
+    fn ports(mut ports: [u8]) -> i32 = "rs_usb_ports"
+    fn tty_open(path: [u8], baud: u64) -> i32 = "rs_tty_open"
+    fn elm(fd: i32, cmd: [u8], timeout: u64, mut out: [u8]) -> i32 = "rs_elm"
+    fn can_open(channel: [u8]) -> i32 = "rs_can_open"
+    fn can_query(fd: i32, data: [u8]) -> i32 = "rs_can_query"
+    fn can_continue(fd: i32, ecu: u64) -> i32 = "rs_can_continue"
+    fn can_recv(fd: i32, timeout: u64, mut frame: [u8]) -> i32 = "rs_can_recv"
+}
+
+pub struct Transport {
+    pub kind: str
+    pub device: str
+    pub baud: u64
+    pub name: str
+    pub strict: bool = false
+    pub replay: Vec<Recording> = []
+    priv fd: i32 = -1
+    priv connected: bool = false
+    priv protocol_ready: bool = false
+}
+
+pub fn Transport.new(kind: str, device: str, baud: u64) -> Transport {
+    let name = if kind == "demo" { "Recorded vehicle session" }
+        else if kind == "can" { "SocketCAN OBD adapter" }
+        else { "ELM327 serial adapter" }
+    let replay = if kind == "demo" { demo_recordings() } else { [] }
+    Transport { kind: kind.clone(), device: device.clone(), baud, name, replay }
+}
+
+pub fn Transport.close(mut t: Transport) needs { Hardware } {
+    if t.fd >= 0 { Hardware.close(t.fd) }
+    t.fd = -1
+    t.connected = false
+    t.protocol_ready = false
+}
+
+priv fn Transport.command(mut t: Transport, cmd: str, timeout: u64) -> str
+    needs { Hardware } fails { TransportError } {
+    let buf: Vec<u8> = Vec.filled(32768, 0)
+    let n = Hardware.elm(t.fd, cmd, timeout, mut buf.slice_mut(0, 32768))
+    if n < 0 {
+        t.close()
+        fail TransportError { message: "Adapter disconnected or lost synchronization during $cmd" }
+    }
+    if n == 0 { fail TransportError { message: "Adapter timed out while processing $cmd" } }
+    std.text.from_utf8(buf.slice(0, n.to_u64())) catch {
+        std.Malformed { .. } => fail TransportError { message: "Invalid adapter text" }
+    }
+}
+
+pub fn Transport.connect(mut t: Transport) needs { Hardware } fails { TransportError } {
+    t.close()
+    errdefer t.close()
+    if t.kind == "serial" {
+        t.fd = Hardware.tty_open(t.device, t.baud)
+        if t.fd < 0 { fail TransportError { message: "Unable to open serial port ${t.device}" } }
+        for cmd in ["ATZ", "ATE0", "ATL1", "ATS0", "ATH0", "ATSP0"] {
+            let reply = std.text.ascii_upper_str(t.command(cmd, 3000)?).trim()
+            if reply.is_empty() || reply == "?" || (cmd != "ATZ" && !reply.contains("OK")) {
+                fail TransportError { message: "Adapter rejected $cmd" }
+            }
+        }
+    } else if t.kind == "can" {
+        t.fd = Hardware.can_open(t.device)
+        if t.fd < 0 {
+            fail TransportError { message: "Unable to open SocketCAN interface ${t.device}" }
+        }
+    } else if t.kind != "demo" {
+        fail TransportError { message: "Unknown transport" }
+    }
+    t.connected = true
+}
+
+pub fn Transport.request(mut t: Transport, payload: Vec<u8>) -> Vec<Vec<u8>>
+    needs { Hardware } fails { TransportError } {
+    if !allowed(payload) { fail TransportError { message: "Blocked non-diagnostic request" } }
+    if !t.connected { fail TransportError { message: "Adapter is not connected" } }
+    let replies = t.query(payload)?
+    if t.strict && !consistent_replies(payload, replies) {
+        fail TransportError { message: "Missing, conflicting or malformed ECU replies" }
+    }
+    replies
+}
+
+priv fn Transport.query(mut t: Transport, payload: Vec<u8>) -> Vec<Vec<u8>>
+    needs { Hardware } fails { TransportError } {
+    if t.kind == "can" { return can_request(t.fd, payload)? }
+    let cmd = std.text.ascii_upper_str(std.text.to_hex(payload))
+    if t.kind == "demo" {
+        let replies = replay_request(t.replay, payload)
+        if replies.is_empty() { fail TransportError { message: "No recorded response for $cmd" } }
+        return replies
+    }
+    // Automatic protocol selection is deferred to the first diagnostic request.
+    let timeout: u64 = if t.protocol_ready { 2000 } else { 15000 }
+    let raw = t.command(cmd, timeout)?
+    if t.strict && std.text.ascii_upper_str(raw).replace(" ", "").contains("NODATA") {
+        fail TransportError { message: "Adapter reported no data" }
+    }
+    let replies = parse_elm(raw)?
+    t.protocol_ready = true
+    replies
+}
+
+test "replay observes the connection lifecycle and read-only boundary" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        assert (try t.request([3])).is_err()
+        t.connect()?
+        assert (try t.request([4])).is_err()
+        assert t.request([3])?[0][0] == 67
+        t.close()
+        assert (try t.request([3])).is_err()
+    }
+}
+
+priv struct Assembly {
+    expected: u64 = 0
+    sequence: u8 = 1
+    data: Vec<u8> = []
+}
+
+priv fn matches_query(data: Vec<u8>, query: Vec<u8>) -> bool {
+    if data.len() >= 3 && data[0] == 0x7F && data[1] == query[0] { return true }
+    if data.is_empty() || data[0] != query[0] + 0x40 { return false }
+    query.len() == 1 || (data.len() > 1 && data[1] == query[1])
+}
+
+// ISO-TP state is independent per responding ECU. A pending first frame is
+// acknowledged only when its payload matches the current read request.
+priv fn Assembly.consume(mut a: Assembly, frame: Vec<u8>, query: Vec<u8>) -> Vec<u8>
+    fails { TransportError } {
+    if frame.is_empty() { fail TransportError { message: "Empty CAN frame" } }
+    let kind = frame[0] >> 4
+    let low = frame[0] & 15
+    if kind == 0 {
+        let n = low.to_u64()
+        if n == 0 || n + 1 > frame.len() {
+            fail TransportError { message: "Invalid ISO-TP single frame" }
+        }
+        let response = frame.slice(1, n + 1)
+        if matches_query(response, query) { return response }
+        return []
+    }
+    if kind == 1 {
+        if frame.len() != 8 { fail TransportError { message: "Truncated ISO-TP first frame" } }
+        let length = low.to_u64() * 256 + frame[1].to_u64()
+        if length <= 7 { fail TransportError { message: "Invalid ISO-TP first-frame length" } }
+        let prefix = frame.slice(2, 8)
+        if !matches_query(prefix, query) { return [] }
+        if a.expected != 0 { fail TransportError { message: "Duplicate ISO-TP first frame" } }
+        a.expected = length
+        a.data = prefix
+        a.sequence = 1
+        return []
+    }
+    if kind != 2 || a.expected == 0 || frame.len() == 1 {
+        fail TransportError { message: "Unexpected ISO-TP frame" }
+    }
+    if low != a.sequence { fail TransportError { message: "ISO-TP sequence error" } }
+    a.sequence = (low + 1) & 15
+    for i in 1..frame.len() {
+        a.data.push(frame[i])
+        if a.data.len() == a.expected {
+            a.expected = 0
+            return std.mem.take(mut a.data)
+        }
+    }
+    []
+}
+
+priv fn drain_can(fd: i32) needs { Hardware } fails { TransportError } {
+    let buf: Vec<u8> = Vec.filled(9, 0)
+    for i in 0..256 {
+        let n = Hardware.can_recv(fd, 0, mut buf.slice_mut(0, 9))
+        if n == 0 { break }
+        if n < 0 || i == 255 { fail TransportError { message: "Could not drain stale CAN frames" } }
+    }
+}
+
+priv fn can_request(fd: i32, payload: Vec<u8>) -> Vec<Vec<u8>>
+    needs { Hardware } fails { TransportError } {
+    drain_can(fd)?
+    let buf: Vec<u8> = Vec.filled(9, 0)
+    if Hardware.can_query(fd, payload) < 0 { fail TransportError { message: "CAN query failed" } }
+    let replies: Vec<Vec<u8>> = []
+    let assemblies = Vec.filled(8, Assembly {})
+    let deadline = Hardware.millis() + 2000
+    let end = deadline
+    while true {
+        let now = Hardware.millis()
+        if now >= end { break }
+        let n = Hardware.can_recv(fd, end - now, mut buf.slice_mut(0, 9))
+        if n == 0 { break }
+        if n < 0 { fail TransportError { message: "Could not receive CAN frame" } }
+        let ecu = buf[0].to_u64()
+        let frame = buf.slice(1, n.to_u64())
+        let reply = assemblies[ecu].consume(frame, payload)?
+        if !reply.is_empty() {
+            replies.push(reply)
+            end = std.num.min(deadline, Hardware.millis() + 50)
+        } else if frame[0] >> 4 == 1 && assemblies[ecu].expected != 0 {
+            if Hardware.can_continue(fd, ecu) < 0 {
+                fail TransportError { message: "Could not send ISO-TP flow control" }
+            }
+        }
+    }
+    for a in assemblies {
+        if a.expected != 0 { fail TransportError { message: "Incomplete ISO-TP response" } }
+    }
+    replies
+}
+
+test "ISO-TP correlates replies and rejects truncated or out-of-order frames" {
+    let a = Assembly {}
+    let query: Vec<u8> = [9, 2]
+    assert a.consume([3, 65, 5, 1], query)?.is_empty()
+    assert a.consume([3, 127, 9, 18], query)? == [127, 9, 18]
+    assert a.consume([16, 10, 73, 2, 1, 49, 50, 51], query)?.is_empty()
+    assert (try a.consume([34, 52, 53, 54, 55], query)).is_err()
+    let reply = a.consume([33, 52, 53, 54, 55, 0, 0, 0], query)?
+    assert reply == [73, 2, 1, 49, 50, 51, 52, 53, 54, 55]
+    assert a.expected == 0
+    assert (try a.consume([4, 65, 5], query)).is_err()
+    assert (try a.consume([33, 52], query)).is_err()
+    assert (try a.consume([], query)).is_err()
+    assert a.consume([16, 10, 65, 5, 1, 2, 3, 4], query)?.is_empty()
+    assert a.expected == 0
+}
+
+@derive(std.Json)
+pub struct Adapter {
+    pub device: str
+    pub label: str
+    pub baud: u64
+    pub identifier: str
+}
+
+priv fn recognized_adapter(token: str) -> bool {
+    if token.starts_with("STN") && token.len() >= 6 && token.len() <= 8 {
+        for i in 3..token.len() {
+            if !std.text.is_ascii_digit(token.byte(i)) { return false }
+        }
+        return true
+    }
+    for name in ["ELM327", "OBDLINK", "VLINKER", "V-LINKER", "VGATE", "V-GATE"] {
+        if token == name { return true }
+    }
+    false
+}
+
+priv fn identify(raw: str) -> str {
+    for line in raw.replace("\r", "\n").lines() {
+        if !std.text.is_ascii(line) { continue }
+        let upper = std.text.ascii_upper_str(line)
+        let start: u64 = 0
+        for i in 0..=upper.len() {
+            if i < upper.len() {
+                let b = upper.byte(i)
+                if std.text.is_ascii_alnum(b) || b == 45 || b == 95 { continue }
+            }
+            if recognized_adapter(upper[start..i]) { return line.trim() }
+            start = i + 1
+        }
+    }
+    ""
+}
+
+priv fn probe(device: str, baud: u64) -> str needs { Hardware } {
+    let fd = Hardware.tty_open(device, baud)
+    if fd < 0 { return "" }
+    defer Hardware.close(fd)
+    let buf: Vec<u8> = Vec.filled(512, 0)
+    let n = Hardware.elm(fd, "ATI", 750, mut buf.slice_mut(0, 512))
+    if n <= 0 { return "" }
+    identify(std.text.from_utf8(buf.slice(0, n.to_u64())) ?? "")
+}
+
+// Only USB serial devices whose ATI reply identifies an OBD adapter qualify.
+pub fn discover() -> Vec<Adapter> needs { Hardware } {
+    let buf: Vec<u8> = Vec.filled(16384, 0)
+    let n = Hardware.ports(mut buf.slice_mut(0, 16384))
+    if n <= 0 { return [] }
+    let devices = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
+    let found: Vec<Adapter> = []
+    for port in devices.lines() {
+        if port.len() < 2 { continue }
+        let device = port[1..port.len()].clone()
+        let rates: Vec<u64> = if port.starts_with("+") { [115200, 38400, 9600] }
+            else { [38400, 115200, 9600] }
+        for baud in rates {
+            let identifier = probe(device, baud)
+            if !identifier.is_empty() {
+                let label = "$device — $identifier"
+                found.push(Adapter { device: device.clone(), label, baud, identifier })
+                break
+            }
+        }
+    }
+    found.sort_by { a, b => a.device.cmp(b.device) }
+    found
+}
+
+test "discovery requires a recognized adapter identifier" {
+    assert identify("ATI\r\rELM327 v2.3\r") == "ELM327 v2.3"
+    assert identify("STN1110 v4") == "STN1110 v4"
+    assert identify("obdlink EX") == "obdlink EX"
+    assert identify("V-LINKER") == "V-LINKER"
+    for bad in ["Linux console", "STN123456", "STN12", "notELM327", "ATI"] {
+        assert identify(bad).is_empty()
+    }
+}
+
+test "ISO-TP sequence numbers wrap from 15 to 0" {
+    let a = Assembly {}
+    let query: Vec<u8> = [3]
+    assert a.consume([16, 118, 67, 1, 2, 3, 4, 5], query)?.is_empty()
+    for seq in 1..16 {
+        let pci = 32 + seq.to_u8()
+        assert a.consume([pci, 1, 2, 3, 4, 5, 6, 7], query)?.is_empty()
+    }
+    let response = a.consume([32, 1, 2, 3, 4, 5, 6, 7], query)?
+    assert response.len() == 118
+    assert response[117] == 7
+}
+
+// Separate from request() and its read-only allowlist. The native call consumes
+// the dashboard confirmation even on a failed write.
+pub fn Transport.clear_once(mut t: Transport) -> bool needs { Hardware } {
+    if !t.strict || !t.connected || t.fd < 0 { return false }
+    if t.kind == "serial" {
+        let data: Vec<u8> = Vec.filled(4096, 0)
+        let n = Hardware.clear_serial(t.fd, mut data.slice_mut(0, 4096))
+        if n <= 0 { return false }
+        let raw = std.text.from_utf8(data.slice(0, n.to_u64())) ?? ""
+        return serial_ack(raw)
+    }
+    if t.kind != "can" || (try drain_can(t.fd)).is_err() { return false }
+    if Hardware.clear_can(t.fd) < 0 { return false }
+    let deadline = Hardware.millis() + 2000
+    let buf: Vec<u8> = Vec.filled(9, 0)
+    let acknowledged = false
+    while true {
+        let now = Hardware.millis()
+        if now >= deadline { break }
+        let n = Hardware.can_recv(t.fd, deadline - now, mut buf.slice_mut(0, 9))
+        if n == 0 { break }
+        if n < 3 || buf[1] != 1 || buf[2] != 0x44 { return false }
+        acknowledged = true
+    }
+    acknowledged
+}
+
+priv fn serial_ack(raw: str) -> bool {
+    let seen = false
+    for line in raw.replace("\r", "\n").lines() {
+        if line.trim().is_empty() { continue }
+        if line.trim() != "44" { return false }
+        seen = true
+    }
+    seen
+}
+
+test "only unambiguous mode 04 acknowledgements are accepted" {
+    assert serial_ack("44\r\n44\r")
+    for raw in ["", "04", "44 00", "7F0411", "44\r7F0411", "44\rNO DATA", "STOPPED"] {
+        assert !serial_ack(raw)
+    }
+}

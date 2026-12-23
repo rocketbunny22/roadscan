@@ -1,0 +1,286 @@
+namespace roadscan
+
+extern service Window {
+    fn init(css: [u8]) = "rs_init"
+    fn confirm(info: [u8]) -> i32 = "rs_confirm"
+    fn finish_clear() = "rs_finish_clear"
+    fn shutdown() = "rs_shutdown"
+    fn event() -> i32 = "rs_event"
+    fn message(mut data: [u8]) -> u64 = "rs_message"
+    fn warning(mut data: [u8]) -> u64 = "rs_warning"
+    fn button(id: i32, title: [u8], enabled: i32) = "rs_button"
+    fn label(id: i32, text: [u8]) = "rs_label"
+    fn clear_rows() = "rs_clear_rows"
+    fn row(key: [u8], value: [u8], unit: [u8]) = "rs_row"
+    fn choices_clear() = "rs_choices_clear"
+    fn choice(text: [u8]) = "rs_choice"
+    fn enable_picker(enabled: i32) = "rs_enable_picker"
+    fn selected() -> i32 = "rs_selected"
+    fn arg(text: [u8]) = "rs_arg"
+    fn start(streaming: i32) = "rs_start"
+    fn stop() = "rs_stop"
+    fn record(title: [u8], body: [u8]) = "rs_record"
+    fn history() = "rs_history"
+}
+
+fn style() -> str {
+    """
+    QWidget { background: #101923; color: #edf4fa; font-size: 14px; }
+    QLabel { background: transparent; }
+    #title { font-size: 27px; font-weight: 700; }
+    #caption, #status { color: #abbfcd; font-size: 12px; }
+    #metric, #section { font-size: 17px; font-weight: 600; }
+    #badge { color: #94dfce; background: #203c3d; border-radius: 8px; padding: 8px; }
+    #panel, QTableWidget, QPlainTextEdit { background: #18232e; border: 1px solid #2b3b49;
+        border-radius: 8px; padding: 8px; alternate-background-color: #1e2c39; }
+    QPushButton, QComboBox, QHeaderView::section { background: #223240;
+        border: 1px solid #3a5062; padding: 9px 13px; border-radius: 5px; }
+    QPushButton:hover { background: #30485a; }
+    #primary:enabled { color: #102620; background: #77d9be; font-weight: 700; }
+    QPushButton:disabled, QComboBox:disabled { color: #8ba0af; }
+    #clear:enabled { color: #ffd997; border-color: #916635; }
+    QLineEdit { padding: 8px; border: 1px solid #648290; }
+    QDialog { padding: 14px; }
+    #warnings { color: #f1ca85; background: #342d22; padding: 10px; }
+    """
+}
+
+fn worker_output(warning: bool) -> str needs { Window } {
+    let data = std.bytes.Bytes.new()
+    let n = if warning { Window.warning(mut data.slice_mut(0, 0)) }
+        else { Window.message(mut data.slice_mut(0, 0)) }
+    data.resize(n, 0)
+    let _ = Window.message(mut data.slice_mut(0, n))
+    data.to_str() ?? ""
+}
+
+fn field(record: std.json.Value, key: str) -> std.json.Value {
+    record.get(key) ?? std.json.Value.Null
+}
+
+fn display(record: std.json.Value, key: str) -> str {
+    let value = field(record, key)
+    if value.is_null() { return "" }
+    value.as_str().unwrap_or(value.encode())
+}
+
+fn render_live(values: std.json.Value, update: bool) -> str needs { Window } {
+    if update { Window.clear_rows() }
+    let lines: Vec<str> = []
+    for i in 0..values.len() {
+        let item = values.at(i) ?? std.json.Value.Null
+        let name = display(item, "label")
+        let value = display(item, "value")
+        let unit = display(item, "unit")
+        if update { Window.row(name, value, unit) }
+        lines.push("$name: $value $unit")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn render(record: std.json.Value, update: bool) needs { Window } {
+    let vin = field(record, "vin").as_str().unwrap_or("Unavailable")
+    let readiness = field(record, "readiness")
+    let mil = "Unavailable"
+    let status = "Unavailable"
+    let monitors: Vec<str> = []
+    if readiness.is_object() {
+        mil = if field(readiness, "mil_on").as_bool().unwrap_or(false) { "ON · Attention needed" } else { "Off" }
+        let missing = field(readiness, "incomplete_monitors")
+        for i in 0..missing.len() {
+            if (try missing.at(i)) is .Ok(m) { monitors.push(m.as_str().unwrap_or("")) }
+        }
+        status = if monitors.is_empty() { "Complete" } else { "${monitors.len()} incomplete" }
+    }
+    let codes = field(record, "trouble_codes")
+    let details: Vec<str> = []
+    for i in 0..codes.len() {
+        let dtc = codes.at(i) ?? std.json.Value.Null
+        let code = display(dtc, "code")
+        let state = display(dtc, "status")
+        let description = display(dtc, "description")
+        details.push("$code ($state)\n$description")
+    }
+    if details.is_empty() { details.push("No trouble codes returned.") }
+    let warnings = field(record, "warnings")
+    let notes: Vec<str> = []
+    if !monitors.is_empty() {
+        let names = std.text.join(monitors, ", ")
+        notes.push("Incomplete monitors · $names")
+    }
+    for i in 0..warnings.len() {
+        let warning = warnings.at(i) ?? std.json.Value.Null
+        notes.push(warning.as_str().unwrap_or(""))
+    }
+    let live = render_live(field(record, "live_values"), update)
+    let faults = std.text.join(details, "\n\n")
+    let notice = std.text.join(notes, "\n")
+    let count = codes.len()
+    if update {
+        Window.label(0, vin)
+        Window.label(1, mil)
+        Window.label(2, status)
+        Window.label(3, "$count")
+        Window.label(4, notice)
+        Window.label(6, faults)
+    } else {
+        let time = display(record, "started_at")
+        let name = display(record, "adapter_name")
+        let ignition = display(readiness, "ignition_type")
+        let stored = display(readiness, "stored_dtc_count")
+        let report = "$name\nVIN: $vin\nMIL: $mil   ·   Readiness: $status   $ignition   $stored stored\n\n"
+        report.push("Live data\n$live\n\nTrouble codes\n$faults\n\n$notice")
+        Window.record("$time   ·   $vin   ·   $count DTCs", report)
+    }
+}
+
+fn show_history() needs { Window, Database, std.sys.Env, std.sys.Fs } {
+    let rows = history("", 50) catch {
+        AppError { message } => { Window.label(5, message); return }
+    }
+    for row in rows {
+        if (try std.json.Value.parse(row)) is .Ok(record) { render(record, false) }
+    }
+    Window.history()
+}
+
+fn start_worker(opts: Options, monitor: bool, pids: str) needs { Window } {
+    if monitor {
+        Window.arg("_monitor")
+        Window.arg("--pids")
+        Window.arg(pids)
+    } else {
+        Window.arg(if opts.kind == "demo" { "demo" } else { "scan" })
+    }
+    if opts.kind == "serial" {
+        Window.arg("--serial-port")
+        Window.arg(opts.device)
+        Window.arg("--baud")
+        Window.arg("${opts.baud}")
+    } else if opts.kind == "can" {
+        Window.arg("--can-channel")
+        Window.arg(opts.device)
+    } else if monitor { Window.arg("--demo") }
+    Window.start(if monitor { 1 } else { 0 })
+}
+
+fn clear_target(record: std.json.Value) -> str {
+    let codes = field(record, "trouble_codes")
+    for i in 0..codes.len() {
+        let code = codes.at(i) ?? std.json.Value.Null
+        let status = display(code, "status")
+        if status == "stored" || status == "pending" { return display(record, "vin") }
+    }
+    ""
+}
+
+fn dashboard(opts: Options) needs { Window, Database, Hardware, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    Window.init(style())
+    defer Window.shutdown()
+    let auto = opts.kind.is_empty()
+    let active = opts.clone()
+    let candidates: Vec<Adapter> = []
+    let target = ""
+    let pids = ""
+    let searching = false
+    let scanning = false
+    let monitoring = false
+    let event: i32 = 1
+    Window.button(3, "History", 1)
+    while event != 0 {
+        // Qt button events 1–4, selection 5, streaming data 6, completion 7, failure 8.
+        if event == 1 || event == 5 || event == 2 { target = "" }
+        if event == 1 && auto {
+            searching = true
+            active.kind = ""
+            pids = ""
+            Window.choices_clear()
+            Window.choice("Looking for adapters…")
+            Window.label(5, "Checking USB serial devices…")
+            Window.arg("_discover")
+            Window.start(0)
+        } else if event == 1 || event == 5 || (event == 7 && searching) {
+            if searching {
+                searching = false
+                Window.choices_clear()
+                candidates = std.json.decode<Vec<Adapter>>(worker_output(false)) ?? Vec.new<Adapter>()
+                for adapter in candidates { Window.choice(adapter.label) }
+                if candidates.is_empty() { Window.choice("No verified USB adapter") }
+            } else if !auto {
+                let transport = Transport.new(opts.kind, opts.device, opts.baud)
+                Window.choice("${transport.name}  ${opts.device}")
+            }
+            Window.clear_rows()
+            for metric in 0..4u64 { Window.label(metric.to_i32(), "—") }
+            Window.label(4, "")
+            Window.label(6, "Run a scan to check for trouble codes.")
+            if auto {
+                active.kind = ""
+                let index = Window.selected()
+                if index >= 0 && index.to_u64() < candidates.len() {
+                    let adapter = candidates[index.to_u64()]
+                    active.kind = "serial"
+                    active.device = adapter.device.clone()
+                    active.baud = adapter.baud
+                }
+            }
+            pids = ""
+            Window.label(5, if active.kind.is_empty() { "Connect a USB OBD adapter and refresh." } else { "Ready to scan." })
+        } else if event == 2 || event == 3 {
+            let cancel = scanning || (monitoring && event == 3)
+            Window.stop()
+            scanning = false
+            monitoring = false
+            if cancel {
+                Window.label(5, "Stopped.")
+            } else if !active.kind.is_empty() {
+                monitoring = event == 3
+                scanning = !monitoring
+                if scanning { pids = "" }
+                Window.label(5, if monitoring { "Monitoring live data…" } else { "Scanning vehicle…" })
+                start_worker(active, monitoring, pids)
+            }
+        } else if event == 9 && !target.is_empty() && !searching && !scanning && !monitoring {
+            let status = clear_codes(active, target)
+            target = ""
+            pids = ""
+            Window.label(5, status)
+        } else if event == 4 {
+            show_history()
+        } else if event == 6 || event == 7 {
+            let data = worker_output(false)
+            if (try std.json.Value.parse(data)) is .Ok(record) {
+                if event == 6 {
+                    let _ = render_live(record, true)
+                } else {
+                    render(record, true)
+                    pids = field(record, "supported_pids").encode()
+                    if active.kind != "demo" { target = clear_target(record) }
+                    scanning = false
+                    let warning = worker_output(true).trim()
+                    Window.label(5, if warning.is_empty() { "Scan complete." } else { warning })
+                }
+            } else {
+                Window.stop()
+                monitoring = false
+                scanning = false
+                Window.label(5, "Invalid response from scan worker.")
+            }
+        } else if event == 8 {
+            target = ""
+            searching = false
+            monitoring = false
+            scanning = false
+            let error = worker_output(false).trim()
+            Window.label(5, if error.is_empty() { "Scan worker stopped unexpectedly." } else { error })
+        }
+        let unlocked = auto && !searching && !scanning && !monitoring
+        Window.enable_picker(if unlocked && !candidates.is_empty() { 1 } else { 0 })
+        Window.button(0, "Refresh", if unlocked { 1 } else { 0 })
+        Window.button(1, if scanning { "Cancel" } else { "Scan vehicle" }, if active.kind.is_empty() { 0 } else { 1 })
+        Window.button(2, if monitoring { "Stop" } else { "Monitor live" }, if pids.is_empty() { 0 } else { 1 })
+        let can_clear = !target.is_empty() && !monitoring && !searching && !scanning
+        Window.button(4, "Clear codes…", if can_clear { 1 } else { 0 })
+        event = Window.event()
+    }
+}

@@ -1,0 +1,13 @@
+Package {
+    name: "roadscan"
+    version: "0.1.0"
+    entry: "roadscan.main"
+    ffi: Ffi {
+        symbols: ["rs_*"]
+        linux: Link {
+            c_sources: ["io.c"]
+            lib_dirs: ["."]
+            libs: ["roadqt", "Qt6Widgets", "Qt6Gui", "Qt6Core", "stdc++", "sqlite3"]
+        }
+    }
+}

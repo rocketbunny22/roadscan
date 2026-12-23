@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=RoadScan
-Comment=Read-only OBD-II diagnostics
+Comment=OBD-II diagnostics and guarded emissions code clearing
 Exec=RoadScan
 Icon=roadscan
 Terminal=false

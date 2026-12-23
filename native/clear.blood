@@ -1,0 +1,142 @@
+namespace roadscan
+
+// Ordinary diagnostics can display partial results. A safety snapshot cannot
+// silently discard negative responses or select one of two conflicting VINs.
+pub fn consistent_replies(payload: Vec<u8>, replies: Vec<Vec<u8>>) -> bool {
+    if replies.is_empty() || !allowed(payload) { return false }
+    let vin = ""
+    let fragmented = false
+    for r in replies {
+        if r.is_empty() || r[0] != payload[0] + 0x40 { return false }
+        if payload.len() == 2 && (r.len() < 2 || r[1] != payload[1]) { return false }
+        if payload[0] == 9 {
+            if r.len() < 20 {
+                fragmented = true
+            } else {
+                let identity = decode_vin(r) ?? ""
+                if r[2] != 1 || identity.is_empty() || (!vin.is_empty() && vin != identity) {
+                    return false
+                }
+                vin = identity
+            }
+        }
+        if payload[0] == 1 {
+            if payload[1] == 12 && r.len() != 4 { return false }
+            if payload[1] == 13 && r.len() != 3 { return false }
+        }
+    }
+    if fragmented { return vin.is_empty() && (try decode_vin_responses(replies)).is_ok() }
+    true
+}
+
+priv fn stationary(result: ScanResult) -> bool {
+    let rpm = false
+    let speed = false
+    for item in result.live_values {
+        if item.key == "rpm" || item.key == "speed" {
+            if !item.numeric || (item.value != "0" && item.value != "0.0") { return false }
+            if item.key == "rpm" { rpm = true } else { speed = true }
+        }
+    }
+    rpm && speed
+}
+
+priv fn final_motion_check(mut t: Transport) -> bool needs { Hardware } {
+    for pid in [13u8, 12u8] {
+        let rows = t.request([1, pid]) ?? Vec.new<Vec<u8>>()
+        if !consistent_replies([1, pid], rows) { return false }
+        for r in rows {
+            if r[2] != 0 || (pid == 12 && r[3] != 0) { return false }
+        }
+    }
+    true
+}
+
+priv fn has_clearable_codes(result: ScanResult) -> bool {
+    for code in result.trouble_codes {
+        if code.status == "stored" || code.status == "pending" { return true }
+    }
+    false
+}
+
+priv fn preflight(mut t: Transport, vin: str)
+    needs { Hardware, Database, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { AppError } {
+    t.connect() catch { TransportError { message } => fail AppError { message } }
+    let pre = scan(mut t, std.time.format_rfc3339(std.sys.Clock.wall()))
+    let complete = pre.warnings.is_empty()
+    pre.warnings.push("Pre-clear safety snapshot. No clear request had been sent.")
+    let _ = history(scan_json(pre), 0)?
+    if vin.is_empty() || pre.vin != .Some(vin.clone()) {
+        fail AppError { message: "VIN changed or could not be verified." }
+    }
+    if !complete { fail AppError { message: "Incomplete pre-clear scan. Review history." } }
+    if !has_clearable_codes(pre) { fail AppError { message: "No stored or pending codes." } }
+    if !stationary(pre) || !final_motion_check(mut t) {
+        fail AppError { message: "Speed and RPM must both be available and zero." }
+    }
+}
+
+priv fn clear_codes(opts: Options, vin: str) -> str
+    needs { Hardware, Database, Window, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if (opts.kind != "serial" && opts.kind != "can") || vin.is_empty() {
+        return "Clear blocked: scan a connected vehicle first."
+    }
+    let prompt = "Vehicle $vin\nAdapter ${opts.device}\n\n"
+    prompt.push("Mode 04 can erase stored and pending emissions codes, freeze frames ")
+    prompt.push("and monitor results across multiple controllers. Readiness resets. ")
+    prompt.push("Permanent codes cannot be cleared with this tool.\n\n")
+    prompt.push("This does not repair faults. Save needed data first. Keep the vehicle ")
+    prompt.push("parked with the engine off and ignition on through verification. ")
+    prompt.push("Type CLEAR to proceed.")
+    if Window.confirm(prompt) != 1 { return "Code clearing cancelled." }
+    defer Window.finish_clear()
+    Window.label(5, "Checking vehicle and saving pre-clear scan…")
+    let t = Transport.new(opts.kind, opts.device, opts.baud)
+    t.strict = true
+    defer t.close()
+    preflight(mut t, vin) catch {
+        AppError { message } => return "Clear blocked: $message"
+    }
+    Window.label(5, "Sending one Mode 04 request…")
+    if !t.clear_once() {
+        return "Clear outcome unknown. Do not retry. Run a fresh scan before taking further action."
+    }
+    Window.label(5, "Clear acknowledged. Verifying vehicle…")
+    let post = scan(mut t, std.time.format_rfc3339(std.sys.Clock.wall()))
+    let verified = post.warnings.is_empty() && post.vin == .Some(vin.clone())
+    post.warnings.push(if verified { "Post-clear verification after Mode 04 acknowledgement." }
+        else { "Post-clear verification incomplete. Check vehicle identity and rescan." })
+    let data = scan_json(post)
+    if (try std.json.Value.parse(data)) is .Ok(record) { render(record, true) }
+    if (try history(data, 0)).is_err() {
+        return "Clear acknowledged. Could not save verification. Check history storage and rescan."
+    }
+    if !verified { return "Clear acknowledged. Verification incomplete. Check vehicle and rescan." }
+    if has_clearable_codes(post) { return "Clear acknowledged. Stored or pending codes remain." }
+    "Clear acknowledged. Verification found no stored or pending codes."
+}
+
+test "authorization rejects mixed replies, malformed motion data and ambiguous VINs" {
+    assert !consistent_replies([1, 12], [])
+    assert !consistent_replies([1, 12], [[65, 12, 0, 0], [127, 1, 17]])
+    assert !consistent_replies([1, 13], [[65, 13]])
+    let a: Vec<u8> = Vec.filled(20, 65)
+    let b: Vec<u8> = Vec.filled(20, 66)
+    for i in 0..3u64 {
+        let prefix: Vec<u8> = [73, 2, 1]
+        a[i] = prefix[i]
+        b[i] = prefix[i]
+    }
+    assert !consistent_replies([9, 2], [a, b])
+}
+
+test "motion needs both zero signals from every responding ECU" {
+    let result = ScanResult {}
+    assert !stationary(result)
+    result.live_values.push(decode_live_value(12, [65, 12, 0, 0])?)
+    assert !stationary(result)
+    result.live_values.push(decode_live_value(13, [65, 13, 0])?)
+    assert stationary(result)
+    result.live_values.push(decode_live_value(12, [65, 12, 0, 1])?)
+    assert !stationary(result)
+}
