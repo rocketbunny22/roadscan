@@ -15,6 +15,8 @@ pub struct LiveValue {
     pub value: str
     pub unit: str
     pub numeric: bool
+    pub source: str = ""
+    pub observed_at: str = ""
 }
 
 @derive(std.Json)
@@ -44,6 +46,9 @@ pub fn hex_byte(n: u64) -> str {
 }
 
 pub fn positive_responses(responses: Vec<Vec<u8>>, service: u64) -> Vec<Vec<u8>> fails { ProtocolError } {
+    if responses.is_empty() {
+        fail ProtocolError { message: "No ECU response for OBD service 0x${hex_byte(service)}" }
+    }
     let valid = [r.clone() for r in responses if r.len() > 0 && r[0].to_u64() == service + 0x40]
     if valid.len() > 0 { return valid }
     for r in responses {
@@ -78,7 +83,7 @@ test "bitmaps and hex" {
 }
 
 pub fn decode_readiness_status(response: Vec<u8>) -> ReadinessStatus fails { ProtocolError } {
-    if response.len() < 6 || response[0] != 0x41 || response[1] != 1 {
+    if response.len() != 6 || response[0] != 0x41 || response[1] != 1 {
         fail ProtocolError { message: "Invalid Mode 01 monitor-status response" }
     }
     let a = response[2].to_u64()
@@ -86,26 +91,25 @@ pub fn decode_readiness_status(response: Vec<u8>) -> ReadinessStatus fails { Pro
     let c = response[4].to_u64()
     let d = response[5].to_u64()
     let compression = (b & 8) != 0
-    let primary = if compression {
-        ["Misfire", "Fuel system", "Components", "", "NMHC catalyst", "NOx/SCR", "", "Boost pressure"]
+    // https://en.wikipedia.org/wiki/OBD-II_PIDs#Service_01_PID_01_-_Monitor_status_since_DTCs_cleared
+    // https://www.pgmfi.org/files/sae_obdii_j1979_200204.pdf#page=101
+    // Mode 01 PID 01: B0..2 support is paired with B4..6 incomplete.
+    // C and D pair the engine-specific availability and incomplete bits.
+    let common: Vec<str> = ["Misfire", "Fuel system", "Components"]
+    let specific: Vec<str> = if compression {
+        ["NMHC catalyst", "NOx/SCR", "", "Boost pressure", "",
+         "Exhaust-gas sensor", "PM filter", "EGR/VVT"]
     } else {
-        ["Misfire", "Fuel system", "Components", "", "Catalyst", "Heated catalyst",
-         "Evaporative system", "Secondary air system"]
-    }
-    let secondary: Vec<str> = if compression {
-        ["Exhaust-gas sensor", "PM filter", "EGR/VVT"]
-    } else {
-        ["A/C refrigerant", "Oxygen sensor", "Oxygen-sensor heater", "EGR/VVT"]
+        ["Catalyst", "Heated catalyst", "Evaporative system", "Secondary air system",
+         "Gasoline particulate filter", "Oxygen sensor", "Oxygen-sensor heater", "EGR/VVT"]
     }
     let monitors: Vec<str> = []
-    for i in 0..primary.len() {
-        if (b & c & (1 << i)) != 0 && primary[i] != "" {
-            monitors.push(primary[i].clone())
-        }
+    for i in 0..common.len() {
+        if (b & (b >> 4) & (1 << i)) != 0 { monitors.push(common[i].clone()) }
     }
-    for i in 0..secondary.len() {
-        if (d & (d >> 4) & (1 << i)) != 0 {
-            monitors.push(secondary[i].clone())
+    for i in 0..specific.len() {
+        if (c & d & (1 << i)) != 0 && specific[i] != "" {
+            monitors.push(specific[i].clone())
         }
     }
     ReadinessStatus {
@@ -117,7 +121,7 @@ pub fn decode_readiness_status(response: Vec<u8>) -> ReadinessStatus fails { Pro
 }
 
 pub fn decode_dtcs(response: Vec<u8>, status: str) -> Vec<DiagnosticTroubleCode> fails { ProtocolError } {
-    if response.len() == 0 || (response[0] != 0x43 && response[0] != 0x47 && response[0] != 0x4a) {
+    if response.len() < 2 || (response[0] != 0x43 && response[0] != 0x47 && response[0] != 0x4a) {
         fail ProtocolError { message: "Invalid diagnostic trouble code response" }
     }
     if response.len() % 2 == 0 && response[response.len()-1] != 0 {
@@ -138,6 +142,61 @@ pub fn decode_dtcs(response: Vec<u8>, status: str) -> Vec<DiagnosticTroubleCode>
         })
     }
     result
+}
+
+// ELM327DSI p.32: ISO 15765-4 places a count before the two-byte codes.
+// https://cdn.sparkfun.com/assets/learn_tutorials/8/3/ELM327DS.pdf#page=32
+// Headerless ELM replies omit the protocol identity. Classic replies have an
+// odd total length (service + pairs), counted replies an even total length.
+pub fn decode_scan_dtcs(response: Vec<u8>, status: str, known_can: bool)
+    -> Vec<DiagnosticTroubleCode> fails { ProtocolError } {
+    let expected: u8 = match status {
+        "stored" => 0x43,
+        "pending" => 0x47,
+        "permanent" => 0x4a,
+        _ => fail ProtocolError { message: "Unknown trouble code status" },
+    }
+    if response.len() < 2 || response[0] != expected {
+        fail ProtocolError { message: "Invalid diagnostic trouble code response" }
+    }
+    if !known_can && response.len() % 2 == 1 {
+        return decode_dtcs(response, status)?
+    }
+    let count = response[1].to_u64()
+    if response.len() != 2 + count * 2 {
+        fail ProtocolError { message: "Trouble code count does not match response length" }
+    }
+    let normalized: Vec<u8> = [expected]
+    for index in 0..count {
+        let start = 2 + index * 2
+        if response[start] == 0 && response[start + 1] == 0 {
+            fail ProtocolError { message: "Empty trouble code in counted response" }
+        }
+        normalized.push(response[start])
+        normalized.push(response[start + 1])
+    }
+    if count == 0 { return [] }
+    decode_dtcs(normalized, status)?
+}
+
+test "SocketCAN scans require exact nonempty DTC pairs after the count" {
+    let codes = decode_scan_dtcs([0x43, 2, 1, 0x33, 3, 0], "stored", true)?
+    assert codes.len() == 2 && codes[0].code == "P0133" && codes[1].code == "P0300"
+    assert decode_scan_dtcs([0x47, 0], "pending", true)?.is_empty()
+    assert decode_scan_dtcs([0x4a, 1, 0xc1, 0], "permanent", true)?[0].code == "U0100"
+    let malformed: Vec<Vec<u8>> = [
+        [], [0x43], [0x43, 1], [0x43, 1, 0x33], [0x43, 0, 1, 0x33],
+        [0x43, 2, 1, 0x33], [0x43, 1, 0, 0], [0x43, 2, 1, 0x33, 0, 0], [0x47, 0]
+    ]
+    for row in malformed { assert (try decode_scan_dtcs(row, "stored", true)).is_err() }
+}
+
+test "headerless ELM scans distinguish counted CAN codes from classic padding" {
+    assert decode_scan_dtcs([0x43, 1, 1, 0x33], "stored", false)?[0].code == "P0133"
+    assert decode_scan_dtcs([0x43, 1, 3, 0], "stored", false)?[0].code == "P0300"
+    let classic = decode_scan_dtcs([0x43, 1, 0x33, 0, 0, 0, 0], "stored", false)?
+    assert classic.len() == 1 && classic[0].code == "P0133"
+    assert (try decode_scan_dtcs([0x43, 2, 3, 0], "stored", false)).is_err()
 }
 
 pub fn describe_dtc(code: str) -> str {
@@ -202,10 +261,21 @@ pub fn describe_dtc(code: str) -> str {
 }
 
 test "readiness" {
-    let status = decode_readiness_status([0x41, 1, 0x81, 5, 5, 0])?
+    let status = decode_readiness_status([0x41, 1, 0x81, 0x55, 5, 0])?
     assert status.mil_on && status.stored_dtc_count == 1
     assert status.ignition_type == "spark"
     assert std.text.join(status.incomplete_monitors, ",") == "Misfire,Components"
+}
+
+test "readiness pairs support with incomplete flags in the correct bytes" {
+    let ready = decode_readiness_status([65, 1, 0, 5, 5, 0])?
+    assert ready.incomplete_monitors.is_empty()
+    let spark = decode_readiness_status([65, 1, 0, 0x21, 0x21, 0x61])?
+    assert std.text.join(spark.incomplete_monitors, ",") == "Catalyst,Oxygen sensor"
+    let diesel = decode_readiness_status([65, 1, 0, 0x2a, 0x4c, 0xff])?
+    assert diesel.ignition_type == "compression"
+    assert std.text.join(diesel.incomplete_monitors, ",") == "Fuel system,Boost pressure,PM filter"
+    assert (try decode_readiness_status([65, 1, 0, 0, 0, 0, 0])).is_err()
 }
 
 test "DTC padding and system prefixes" {
@@ -218,7 +288,7 @@ test "DTC padding and system prefixes" {
 }
 
 pub fn decode_vin(response: Vec<u8>) -> str fails { ProtocolError } {
-    if response.len() < 3 || response[0] != 0x49 || response[1] != 2 {
+    if response.len() < 3 || response[0] != 0x49 || response[1] != 2 || response[2] != 1 {
         fail ProtocolError { message: "Invalid Mode 09 VIN response" }
     }
     let start: u64 = 3
@@ -239,24 +309,26 @@ pub fn decode_vin(response: Vec<u8>) -> str fails { ProtocolError } {
 pub fn decode_vin_responses(responses: Vec<Vec<u8>>) -> str fails { ProtocolError } {
     let fragments: Map<u8, Vec<u8>> = Map.new()
     let broken = false
-    let invalid = false
+    let complete = ""
     for r in responses {
         if r.len() < 2 || r[0] != 0x49 || r[1] != 2 { continue }
         if r.len() >= 20 {
-            let vin = decode_vin(r) ?? ""
-            if vin != "" { return vin }
-            invalid = true
+            let vin = decode_vin(r)?
+            if !complete.is_empty() && complete != vin {
+                fail ProtocolError { message: "Conflicting VINs from multiple ECUs" }
+            }
+            complete = vin
         } else if r.len() < 4 || fragments.contains(r[2]) {
             broken = true
         } else {
             fragments.insert(r[2], r.clone())
         }
     }
-    if broken || fragments.len() > 17 {
+    if broken || fragments.len() > 17 || (!complete.is_empty() && fragments.len() > 0) {
         fail ProtocolError { message: "Vehicle returned incomplete VIN fragments" }
     }
     if fragments.len() == 0 {
-        if invalid { fail ProtocolError { message: "Vehicle returned an invalid VIN" } }
+        if !complete.is_empty() { return complete }
         fail ProtocolError { message: "Vehicle did not return a VIN" }
     }
     let reply: Vec<u8> = [0x49, 2, 1]
@@ -413,6 +485,13 @@ priv fn pid_spec(pid: u64) -> Option<PidSpec> {
     }
 }
 
+pub fn pid_for_key(key: str) -> u64 {
+    for pid in 1..256u64 {
+        if pid_spec(pid) is .Some(info) && info.key == key { return pid }
+    }
+    0
+}
+
 pub fn pid_list() -> Vec<u64> {
     [pid for pid in 0..256u64 if pid_spec(pid).is_some()]
 }
@@ -421,7 +500,7 @@ pub fn decode_live_value(pid: u64, response: Vec<u8>) -> LiveValue fails { Proto
     let .Some(info) = pid_spec(pid) else {
         fail ProtocolError { message: "No decoder is registered for PID 0x${hex_byte(pid)}" }
     }
-    if response.len() < 2 + info.width || response[0] != 0x41 || response[1].to_u64() != pid {
+    if response.len() != 2 + info.width || response[0] != 0x41 || response[1].to_u64() != pid {
         fail ProtocolError { message: "Invalid Mode 01 response for PID 0x${hex_byte(pid)}" }
     }
     let a = response[2].to_u64()
@@ -488,7 +567,11 @@ test "fixed point preserves precision and handles negative values" {
     assert decode_live_value(0x0e, [0x41, 0x0e, 127])?.value == "-0.5"
     assert decode_live_value(0x42, [0x41, 0x42, 0, 1])?.value == "0.001"
     for pid in pid_list() {
-        let value = decode_live_value(pid, [0x41, pid.to_u8(), 255, 255])?
+        let .Some(spec) = pid_spec(pid) else { continue }
+        let full: Vec<u8> = [0x41, pid.to_u8(), 255, 255]
+        let value = decode_live_value(pid, full.slice(0, 2 + spec.width))?
+        assert (try decode_live_value(pid, full.slice(0, 1 + spec.width))).is_err()
+        assert (try decode_live_value(pid, [65, pid.to_u8(), 0, 0, 0])).is_err()
         assert value.value != ""
         if value.numeric { assert (try std.num.parse_f64(value.value)).is_ok() }
     }
@@ -511,4 +594,14 @@ test "supported PID bitmap alignment, width and service are validated" {
     assert (try decode_supported_pids([0x41, 1, 0, 0, 0, 0], 1)).is_err()
     assert (try decode_supported_pids([0x41, 0, 0, 0, 0], 0)).is_err()
     assert (try decode_supported_pids([0x42, 0, 0, 0, 0, 0], 0)).is_err()
+}
+
+test "conflicting VINs must not pick an arbitrary ECU" {
+    let a: Vec<u8> = [73, 2, 1]
+    for i in 0..17 { a.push(65) }
+    let b = a.clone()
+    b[3] = 66
+    assert (try decode_vin_responses([a.clone(), b])).is_err()
+    assert (try decode_vin_responses([a.clone(), [73, 2, 1, 65]])).is_err()
+    assert decode_vin_responses([a.clone(), a])?.len() == 17
 }

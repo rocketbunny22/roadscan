@@ -87,7 +87,7 @@ class NativeIntegration(unittest.TestCase):
 
     def test_serial_scan_history_and_exports(self) -> None:
         scan = json.loads(self.serial_scan().stdout)
-        self.assertEqual(scan["warnings"], [])
+        self.assertEqual(scan["warnings"], ["PID 0x0C: conflicting ECU readings"])
         self.assertEqual(scan["vin"], "A" * 17)
         self.assertEqual(scan["supported_pids"], [1, 12])
         self.assertTrue(scan["readiness"]["mil_on"])
@@ -99,9 +99,10 @@ class NativeIntegration(unittest.TestCase):
             self.assertEqual(json.loads(payload), scan)
         history = json.loads(self.cli("history", "--limit", "1").stdout)
         self.assertEqual(history, [{"id": 1, **scan}])
-        self.cli("export", "--format", "json", "--output", "scans.json")
+        raw = self.cli("export", "--format", "json", "--output", "scans.json", "--include-vin")
+        self.assertIn("VIN", raw.stderr)
         self.assertEqual(json.loads((self.home / "scans.json").read_text()), history)
-        self.cli("export", "--format", "csv", "--output", "scans.csv")
+        self.cli("export", "--format", "csv", "--output", "scans.csv", "--include-vin")
         with (self.home / "scans.csv").open(encoding="utf-8", newline="") as source:
             [row] = csv.DictReader(source)
         self.assertEqual(row["vin"], scan["vin"])
@@ -152,6 +153,45 @@ class NativeIntegration(unittest.TestCase):
         proc = self.serial_scan()
         self.assertIn("history", proc.stderr.lower())
         self.assertEqual(json.loads(proc.stdout)["vin"], "A" * 17)
+
+    def test_shareable_outputs_and_explicit_identity(self) -> None:
+        self.serial_scan()
+        for kind, args in (("report", []), ("export", []), ("export", ["--format", "csv"])):
+            with self.subTest(kind=kind, args=args):
+                path = self.home / f"{kind}-{len(args)}"
+                self.cli(kind, "--output", str(path), *args)
+                self.assertNotIn("A" * 17, path.read_text())
+                self.assertIn("P0133", path.read_text())
+        self.cli("report", "--id", "2", "--output", "absent", status=2)
+        self.assertFalse((self.home / "absent").exists())
+        proc = self.cli("report", "--id", "1", "--include-vin", "--output", "private")
+        self.assertIn("VIN", proc.stderr)
+        self.assertIn("A" * 17, (self.home / "private").read_text())
+
+    def test_worker_rejects_unbounded_or_conflicting_requests(self) -> None:
+        for pids in ("[]", "[0]", "[12,12]", "[3,4,5,6,7]", "[255]", "[" * 200):
+            self.cli("_monitor", "--demo", "--pids", pids, status=2)
+        for args in (
+            ("_discover", "--demo"),
+            ("_monitor", "--demo", "--serial-port", "/missing", "--pids", "[12]"),
+            ("_monitor", "--demo", "--pids", "[12]", "--clear"),
+            ("scan", "--demo"),
+            ("clear",),
+            ("demo", "--can-channel", "can0"),
+            ("export", "--output", "a", "--output", "b"),
+            ("report", "--id", "0", "--output", "a"),
+        ):
+            self.cli(*args, status=2)
+        self.assertFalse(self.db.exists())
+
+    def test_history_cannot_erase_a_successful_insert_via_trigger(self) -> None:
+        self.serial_scan()
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("CREATE TRIGGER erase AFTER INSERT ON scans BEGIN DELETE FROM scans; END")
+        result = self.serial_scan()
+        self.assertIn("not saved", result.stderr)
+        self.assertIn("P0133", result.stdout)
+        self.assertEqual(len(json.loads(self.cli("history").stdout)), 1)
 
     def test_cli_errors(self) -> None:
         self.cli("scan", status=2)

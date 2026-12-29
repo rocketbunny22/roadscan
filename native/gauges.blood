@@ -1,0 +1,66 @@
+namespace roadscan
+
+// Display scales only. These are not manufacturer limits or fault thresholds.
+priv fn scale(pid: u64) -> (i32, i32) {
+    match pid {
+        0x0c => (0, 8000),
+        0x0d => (0, 240),
+        0x05 | 0x0f => (-40, 150),
+        0x06 | 0x07 => (-100, 100),
+        0x0b | 0x33 | 0x30 => (0, 255),
+        0x0e => (-64, 64),
+        0x10 => (0, 660),
+        0x3c | 0x3e => (-40, 1200),
+        0x42 => (0, 24),
+        0x43 => (0, 300),
+        0x44 => (0, 2),
+        0x53 => (0, 330),
+        0x1f | 0x21 | 0x31 | 0x4d | 0x4e => (0, 65535),
+        _ => (0, 100),
+    }
+}
+
+pub fn gauge_spec(key: str) -> (i32, i32, i32) {
+    let pid = pid_for_key(key)
+    let range = scale(pid)
+    (pid.to_i32(), range.0, range.1)
+}
+
+// Vary only the monitor's simulated frames, keeping the recorded scan repeatable.
+pub fn demo_sample(mut records: Vec<Recording>, tick: u64) {
+    let phase = tick % 48
+    let speed = if phase <= 24 { phase } else { 48 - phase }
+    let load = if phase <= 24 { 32 + speed * 6 + tick % 4 * 10 } else { 22 + speed * 2 }
+    let rpm = (1200 + speed * 105 + tick % 3 * 90) * 4
+    for record in mut records {
+        if record.request.len() != 2 || record.request[0] != 1 { continue }
+        match record.request[1] {
+            4 => record.responses = [[65, 4, load.to_u8()]],
+            5 => record.responses = [[65, 5, (90 + std.num.min(tick / 3, 40u64)).to_u8()]],
+            12 => record.responses = [[65, 12, (rpm / 256).to_u8(), (rpm % 256).to_u8()]],
+            13 => record.responses = [[65, 13, (38 + speed * 2).to_u8()]],
+            _ => (),
+        }
+    }
+}
+
+test "gauge scales preserve negative sensor readings and PID identity" {
+    let rpm = gauge_spec("rpm")
+    assert rpm.0 == 12 && rpm.2 == 8000
+    assert gauge_spec("coolant_temp").1 == -40
+    assert gauge_spec("short_term_fuel_trim").1 < 0
+    assert gauge_spec("unknown").0 == 0
+}
+
+test "simulated monitor updates use the normal replay decoder" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        t.connect()?
+        demo_sample(mut t.replay, 0)
+        assert read_live(mut t, 12)?[0].value == "1200.0"
+        demo_sample(mut t.replay, 24)
+        assert read_live(mut t, 12)?[0].value == "3720.0"
+        assert read_live(mut t, 13)?[0].value == "86"
+        t.close()
+    }
+}

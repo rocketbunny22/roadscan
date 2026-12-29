@@ -1,6 +1,10 @@
 // Linux ABI shim for termios, USB tty enumeration and classic SocketCAN.
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <errno.h>
+#include <stddef.h>
+#include <sys/file.h>
+#include <sys/un.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/can.h>
@@ -19,6 +23,24 @@ uint64_t rs_millis(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+int rs_observed_at(uint8_t *out, size_t cap) {
+    struct timespec now;
+    struct tm utc;
+    if (cap < 25 || clock_gettime(CLOCK_REALTIME, &now) || !gmtime_r(&now.tv_sec, &utc))
+        return 0;
+    if (strftime((char *)out, cap, "%Y-%m-%dT%H:%M:%S", &utc) != 19)
+        return 0;
+    return snprintf((char *)out + 19, cap - 19, ".%03ldZ", now.tv_nsec / 1000000) == 5 ? 24 : 0;
+}
+
+static int open_error(int err) {
+    if (err == EPERM || err == EACCES)
+        return -2;
+    if (err == EBUSY || err == EAGAIN || err == EADDRINUSE)
+        return -3;
+    return err == ENOTTY ? -4 : -1;
 }
 
 void rs_io_close(int fd) { close(fd); }
@@ -52,8 +74,10 @@ int rs_tty_open(const uint8_t *name, size_t len, uint64_t baud) {
         return -1;
     int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
     if (fd < 0)
-        return -1;
-    if (tcgetattr(fd, &settings))
+        return open_error(errno);
+    // Native workers share the device inode, including by-id aliases. The
+    // kernel releases the lock on close or process exit, even on cancellation.
+    if (flock(fd, LOCK_EX | LOCK_NB) || tcgetattr(fd, &settings))
         goto error;
     cfmakeraw(&settings);
     settings.c_cflag &= ~(CRTSCTS | CSTOPB);
@@ -61,9 +85,11 @@ int rs_tty_open(const uint8_t *name, size_t len, uint64_t baud) {
     if (cfsetspeed(&settings, speed) || tcsetattr(fd, TCSANOW, &settings))
         goto error;
     return fd;
-error:
+error: {
+    int result = open_error(errno);
     close(fd);
-    return -1;
+    return result;
+}
 }
 
 static int read_request(const uint8_t *data, size_t n) {
@@ -123,12 +149,12 @@ static int prompt(int fd, uint8_t *out, size_t cap, uint64_t deadline) {
             return end == out ? -1 : (int)(end - out);
         used += n;
     }
-    return -1;
+    return -2;
 }
 
 int rs_elm(int fd, const uint8_t *cmd, size_t n, uint64_t ms, uint8_t *out, size_t cap) {
     char line[8];
-    if (device_name(line, sizeof line, cmd, n) || !elm_allowed(line))
+    if (!cap || cap > 32768 || !ms || ms > 15000 || device_name(line, sizeof line, cmd, n) || !elm_allowed(line))
         return -1;
     line[n] = '\r';
     if (tcflush(fd, TCIFLUSH) || write(fd, line, n + 1) != (ssize_t)n + 1)
@@ -139,7 +165,7 @@ int rs_elm(int fd, const uint8_t *cmd, size_t n, uint64_t ms, uint8_t *out, size
         return result;
     // Interrupt the timed-out operation and require a fresh prompt before reuse.
     if (write(fd, "\003", 1) != 1 || prompt(fd, out, cap, rs_millis() + 2000) <= 0)
-        return -1;
+        return -3;
     return 0;
 }
 
@@ -183,6 +209,30 @@ int rs_usb_ports(uint8_t *out, size_t cap) {
     return (int)used;
 }
 
+// Abstract AF_UNIX names are scoped to the network namespace. Use the CAN
+// interface index, not its changeable name, as the advisory lock identity.
+int rs_can_lock(int fd) {
+    struct sockaddr_can bound = {0};
+    socklen_t size = sizeof bound;
+    if (getsockname(fd, (struct sockaddr *)&bound, &size) || bound.can_family != AF_CAN ||
+        bound.can_ifindex <= 0)
+        return -1;
+    struct sockaddr_un lock = {.sun_family = AF_UNIX};
+    int len = snprintf(lock.sun_path + 1, sizeof lock.sun_path - 1, "roadscan.can.%d",
+                       bound.can_ifindex);
+    if (len <= 0 || (size_t)len >= sizeof lock.sun_path - 1)
+        return -1;
+    int guard = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (guard < 0)
+        return open_error(errno);
+    if (bind(guard, (struct sockaddr *)&lock, offsetof(struct sockaddr_un, sun_path) + 1 + len)) {
+        int error = open_error(errno);
+        close(guard);
+        return error;
+    }
+    return guard;
+}
+
 int rs_can_open(const uint8_t *name, size_t len) {
     char channel[IF_NAMESIZE];
     if (device_name(channel, sizeof channel, name, len))
@@ -192,13 +242,14 @@ int rs_can_open(const uint8_t *name, size_t len) {
         return -1;
     int fd = socket(AF_CAN, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, CAN_RAW);
     if (fd < 0)
-        return -1;
+        return open_error(errno);
     struct can_filter filter = {.can_id = 0x7E8,
                                 .can_mask = CAN_EFF_FLAG | CAN_RTR_FLAG | CAN_ERR_FLAG | 0x7F8};
     if (setsockopt(fd, SOL_CAN_RAW, CAN_RAW_FILTER, &filter, sizeof filter) ||
         bind(fd, (struct sockaddr *)&addr, sizeof addr)) {
+        int error = open_error(errno);
         close(fd);
-        return -1;
+        return error;
     }
     return fd;
 }
@@ -220,12 +271,14 @@ int rs_can_continue(int fd, uint64_t ecu) {
 
 int rs_can_recv(int fd, uint64_t timeout, uint8_t *out, size_t cap) {
     struct pollfd p = {fd, POLLIN, 0};
+    if (cap < 9 || timeout > 2000)
+        return -1;
     int status = wait_input(&p, (int)timeout);
     if (status <= 0)
         return status;
     struct can_frame frame;
-    if (read(fd, &frame, sizeof frame) != sizeof frame || frame.len > 8 || frame.can_id < 0x7E8 ||
-        frame.can_id > 0x7EF || cap < 9)
+    if (recv(fd, &frame, sizeof frame, MSG_TRUNC) != sizeof frame || frame.len > 8 || frame.can_id < 0x7E8 ||
+        frame.can_id > 0x7EF)
         return -1;
     out[0] = frame.can_id - 0x7E8;
     memcpy(out + 1, frame.data, frame.len);

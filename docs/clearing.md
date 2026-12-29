@@ -1,5 +1,7 @@
 # Mode 04 safety design
 
+> Release blocked pending [owner safety review](SAFETY_REVIEW.md). This document describes the existing implementation. Do not exercise it on a vehicle in this sprint.
+
 The native dashboard has one write operation. The CLI, replay, general transport
 request API and Linux query allowlists stay read-only. No raw payload, actuator,
 programming or manufacturer-specific commands are accepted.

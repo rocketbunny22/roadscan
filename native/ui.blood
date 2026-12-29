@@ -11,7 +11,11 @@ extern service Window {
     fn button(id: i32, title: [u8], enabled: i32) = "rs_button"
     fn label(id: i32, text: [u8]) = "rs_label"
     fn clear_rows() = "rs_clear_rows"
-    fn row(key: [u8], value: [u8], unit: [u8]) = "rs_row"
+    fn reset_gauges() = "rs_reset_gauges"
+    fn finish_rows() = "rs_finish_rows"
+    fn row(key: [u8], value: [u8], unit: [u8], pid: i32, low: i32, high: i32,
+        observed: [u8]) = "rs_row"
+    fn signal_id(slot: i32) -> i32 = "rs_signal"
     fn choices_clear() = "rs_choices_clear"
     fn choice(text: [u8]) = "rs_choice"
     fn enable_picker(enabled: i32) = "rs_enable_picker"
@@ -20,7 +24,8 @@ extern service Window {
     fn start(streaming: i32) = "rs_start"
     fn stop() = "rs_stop"
     fn record(title: [u8], body: [u8]) = "rs_record"
-    fn history() = "rs_history"
+    fn history() -> i32 = "rs_history"
+    fn preview(text: [u8]) -> i32 = "rs_preview"
 }
 
 fn style() -> str {
@@ -36,6 +41,8 @@ fn style() -> str {
     QPushButton, QComboBox, QHeaderView::section { background: #223240;
         border: 1px solid #3a5062; padding: 9px 13px; border-radius: 5px; }
     QPushButton:hover { background: #30485a; }
+    #gauge { background: #18232e; border: 1px solid #304251; border-radius: 10px; }
+    #sensor { padding: 4px 6px; font-size: 13px; background: #1e2c39; border: none; }
     #primary:enabled { color: #102620; background: #77d9be; font-weight: 700; }
     QPushButton:disabled, QComboBox:disabled { color: #8ba0af; }
     #clear:enabled { color: #ffd997; border-color: #916635; }
@@ -50,7 +57,7 @@ fn worker_output(warning: bool) -> str needs { Window } {
     let n = if warning { Window.warning(mut data.slice_mut(0, 0)) }
         else { Window.message(mut data.slice_mut(0, 0)) }
     data.resize(n, 0)
-    let _ = Window.message(mut data.slice_mut(0, n))
+    if Window.message(mut data.slice_mut(0, n)) != n { return "" }
     data.to_str() ?? ""
 }
 
@@ -70,38 +77,120 @@ fn render_live(values: std.json.Value, update: bool) -> str needs { Window } {
     for i in 0..values.len() {
         let item = values.at(i) ?? std.json.Value.Null
         let name = display(item, "label")
+        let source = display(item, "source")
+        if !source.is_empty() { name.push(" · $source") }
         let value = display(item, "value")
         let unit = display(item, "unit")
-        if update { Window.row(name, value, unit) }
+        if update {
+            let gauge = if field(item, "value").is_number() { gauge_spec(display(item, "key")) }
+                else { (0i32, 0i32, 0i32) }
+            Window.row(name, value, unit, gauge.0, gauge.1, gauge.2, display(item, "observed_at"))
+        }
         lines.push("$name: $value $unit")
     }
+    if update { Window.finish_rows() }
     std.text.join(lines, "\n")
+}
+
+// A missing or rejected service is not a successful zero-code response.
+priv fn trouble_summary(record: std.json.Value) -> (str, str) {
+    let codes = field(record, "trouble_codes")
+    let warnings = field(record, "warnings")
+    let groups: Vec<str> = []
+    let invalid = invalid_codes(codes)
+    let partial = false
+    let known: u64 = 0
+    for state in ["stored", "pending", "permanent"] {
+        let failed = invalid || !codes.is_array() || !warnings.is_array()
+        for i in 0..warnings.len() {
+            let note = warnings.at(i) ?? std.json.Value.Null
+            let warning = note.as_str().unwrap_or("")
+            if warning.trim().is_empty() || warning.starts_with("Could not read $state DTCs") { failed = true }
+        }
+        let entries: Vec<str> = []
+        for i in 0..codes.len() {
+            let dtc = codes.at(i) ?? std.json.Value.Null
+            if display(dtc, "status") != state { continue }
+            let code = field(dtc, "code").as_str().unwrap_or("")
+            if !valid_code(code) { failed = true; continue }
+            let description = display(dtc, "description")
+            entries.push("$code   $description")
+            known += 1
+        }
+        let title = std.text.ascii_upper_str(state)
+        if failed {
+            partial = true
+            entries.push("Unavailable or incomplete")
+        } else if entries.is_empty() { entries.push("None reported") }
+        let body = std.text.join(entries, "\n")
+        groups.push("$title\n$body")
+    }
+    if known != codes.len() {
+        partial = true
+        groups.push("Some entries have an unknown code or status.")
+    }
+    let count = if !partial { "$known" } else if known > 0 { "$known · Partial" } else { "Unknown" }
+    groups.push("A code alone does not identify the failed part.")
+    (count, std.text.join(groups, "\n\n"))
+}
+
+priv fn observed_pids(record: std.json.Value) -> Vec<u64> {
+    let values = field(record, "live_values")
+    let pids: Vec<u64> = []
+    for i in 0..values.len() {
+        let item = values.at(i) ?? std.json.Value.Null
+        let pid = pid_for_key(display(item, "key"))
+        if pid != 0 && !pids.contains(pid) { pids.push(pid) }
+    }
+    pids
+}
+
+priv fn selected_pids(observed: Vec<u64>) -> Vec<u64> needs { Window } {
+    let selected: Vec<u64> = []
+    for i in 0..4u64 {
+        let id = Window.signal_id(i.to_i32())
+        if id <= 0 { continue }
+        let pid = id.to_u64()
+        if observed.contains(pid) && !selected.contains(pid) { selected.push(pid) }
+    }
+    // A vehicle with text-only readings has a live table and no dials.
+    if selected.is_empty() {
+        for pid in observed {
+            if selected.len() == 4 { break }
+            selected.push(pid)
+        }
+    }
+    selected
 }
 
 fn render(record: std.json.Value, update: bool) needs { Window } {
     let vin = field(record, "vin").as_str().unwrap_or("Unavailable")
     let readiness = field(record, "readiness")
-    let mil = "Unavailable"
-    let status = "Unavailable"
+    let mil = "Unknown"
+    let status = "Unknown"
     let monitors: Vec<str> = []
+    let supported = field(record, "supported_pids")
     if readiness.is_object() {
-        mil = if field(readiness, "mil_on").as_bool().unwrap_or(false) { "ON · Attention needed" } else { "Off" }
-        let missing = field(readiness, "incomplete_monitors")
-        for i in 0..missing.len() {
-            if (try missing.at(i)) is .Ok(m) { monitors.push(m.as_str().unwrap_or("")) }
+        if field(readiness, "mil_on").as_bool() is .Some(on) {
+            mil = if on { "ON · Attention needed" } else { "Off" }
         }
-        status = if monitors.is_empty() { "Complete" } else { "${monitors.len()} incomplete" }
+        let missing = field(readiness, "incomplete_monitors")
+        if missing.is_array() {
+            for i in 0..missing.len() {
+                if (try missing.at(i)) is .Ok(m) { monitors.push(m.as_str().unwrap_or("Unknown")) }
+            }
+            status = if monitors.is_empty() { "Complete" } else { "${monitors.len()} incomplete" }
+        }
+    } else if supported.is_array() && supported.len() > 0 {
+        let reported = false
+        for i in 0..supported.len() {
+            let item = supported.at(i) ?? std.json.Value.Null
+            if item.as_u64().unwrap_or(0) == 1 { reported = true }
+        }
+        mil = if reported { "Unavailable" } else { "Unsupported" }
+        status = mil.clone()
     }
-    let codes = field(record, "trouble_codes")
-    let details: Vec<str> = []
-    for i in 0..codes.len() {
-        let dtc = codes.at(i) ?? std.json.Value.Null
-        let code = display(dtc, "code")
-        let state = display(dtc, "status")
-        let description = display(dtc, "description")
-        details.push("$code ($state)\n$description")
-    }
-    if details.is_empty() { details.push("No trouble codes returned.") }
+    let summary = trouble_summary(record)
     let warnings = field(record, "warnings")
     let notes: Vec<str> = []
     if !monitors.is_empty() {
@@ -112,10 +201,11 @@ fn render(record: std.json.Value, update: bool) needs { Window } {
         let warning = warnings.at(i) ?? std.json.Value.Null
         notes.push(warning.as_str().unwrap_or(""))
     }
+    if update { Window.reset_gauges() }
     let live = render_live(field(record, "live_values"), update)
-    let faults = std.text.join(details, "\n\n")
+    let faults = summary.1
     let notice = std.text.join(notes, "\n")
-    let count = codes.len()
+    let count = summary.0
     if update {
         Window.label(0, vin)
         Window.label(1, mil)
@@ -134,14 +224,35 @@ fn render(record: std.json.Value, update: bool) needs { Window } {
     }
 }
 
-fn show_history() needs { Window, Database, std.sys.Env, std.sys.Fs } {
+priv fn preview_report(row: str) needs { Window, Database } {
+    let text = report(row, false) catch {
+        AppError { message } => { Window.label(5, message); return }
+    }
+    if Window.preview(text) != 1 { return }
+    let path = worker_output(false)
+    if Database.write_file(path, text) == 0 {
+        Window.label(5, db_error().message)
+    } else {
+        Window.label(5, "Saved masked report. Review the contents before sharing.")
+    }
+}
+
+fn show_history(demo: bool) needs { Window, Database, std.sys.Env, std.sys.Fs } {
+    if demo {
+        // Never open, create or display the operator's SQLite database in demo mode.
+        let _ = Window.history()
+        return
+    }
     let rows = history("", 50) catch {
         AppError { message } => { Window.label(5, message); return }
     }
     for row in rows {
         if (try std.json.Value.parse(row)) is .Ok(record) { render(record, false) }
     }
-    Window.history()
+    let selected = Window.history()
+    if selected >= 0 && selected.to_u64() < rows.len() {
+        preview_report(rows[selected.to_u64()])
+    }
 }
 
 fn start_worker(opts: Options, monitor: bool, pids: str) needs { Window } {
@@ -174,113 +285,199 @@ fn clear_target(record: std.json.Value) -> str {
     ""
 }
 
+@derive(Copy)
+priv enum Job { Idle, Discovering, Scanning, Monitoring, Stopping }
+
+priv fn scan_status(record: std.json.Value, warning: str) -> str {
+    let partial = field(record, "warnings").len() > 0
+    let text = if partial { "Partial scan" } else { "Scan complete" }
+    let time = display(record,"started_at")
+    let support = field(record, "supported_pids").len()
+    let coverage = if support == 0 { "PID support unknown" } else { "$support PIDs advertised" }
+    text.push("   ·   $time   ·   $coverage")
+    if !warning.is_empty() { text.push("\n$warning") }
+    text
+}
+
 fn dashboard(opts: Options) needs { Window, Database, Hardware, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     Window.init(style())
     defer Window.shutdown()
     let auto = opts.kind.is_empty()
+    let demo = opts.kind == "demo"
     let active = opts.clone()
     let candidates: Vec<Adapter> = []
     let target = ""
-    let pids = ""
-    let searching = false
-    let scanning = false
-    let monitoring = false
+    let snapshot = ""
+    let observed: Vec<u64> = []
+    let job = Job.Idle
+    let rescan = false
+    let stop_status = "Stopped."
     let event: i32 = 1
-    Window.button(3, "History", 1)
     while event != 0 {
-        // Qt button events 1–4, selection 5, streaming data 6, completion 7, failure 8.
-        if event == 1 || event == 5 || event == 2 { target = "" }
-        if event == 1 && auto {
-            searching = true
-            active.kind = ""
-            pids = ""
-            Window.choices_clear()
-            Window.choice("Looking for adapters…")
-            Window.label(5, "Checking USB serial devices…")
-            Window.arg("_discover")
-            Window.start(0)
-        } else if event == 1 || event == 5 || (event == 7 && searching) {
-            if searching {
-                searching = false
-                Window.choices_clear()
-                candidates = std.json.decode<Vec<Adapter>>(worker_output(false)) ?? Vec.new<Adapter>()
-                for adapter in candidates { Window.choice(adapter.label) }
-                if candidates.is_empty() { Window.choice("No verified USB adapter") }
-            } else if !auto {
-                let transport = Transport.new(opts.kind, opts.device, opts.baud)
-                Window.choice("${transport.name}  ${opts.device}")
-            }
+        // 1–4 buttons, 5 adapter, 6 stream, 7 result, 8 error, 9 guarded action,
+        // 10 cancelled worker reaped, 11 report. Ignore actions queued before disable.
+        if (event == 1 || event == 5 || event == 2 || event == 9) && job is .Idle {
+            snapshot = ""
+        }
+        if (event == 1 || event == 5) && job is .Idle {
+            target = ""
+            observed.clear()
+            Window.reset_gauges()
             Window.clear_rows()
             for metric in 0..4u64 { Window.label(metric.to_i32(), "—") }
             Window.label(4, "")
             Window.label(6, "Run a scan to check for trouble codes.")
-            if auto {
-                active.kind = ""
-                let index = Window.selected()
-                if index >= 0 && index.to_u64() < candidates.len() {
-                    let adapter = candidates[index.to_u64()]
-                    active.kind = "serial"
-                    active.device = adapter.device.clone()
-                    active.baud = adapter.baud
+            if event == 1 {
+                Window.choices_clear()
+                if auto {
+                    job = .Discovering
+                    active.kind = ""
+                    Window.choice("Looking for adapters…")
+                    Window.label(5, "Discovering USB adapters…")
+                    Window.arg("_discover")
+                    Window.start(0)
+                } else if demo {
+                    Window.choice("Demo   ·   Simulated vehicle, offline")
+                } else {
+                    let transport = Transport.new(opts.kind, opts.device, opts.baud)
+                    let speed = if opts.kind == "serial" { "   ·   ${opts.baud} baud" } else { "" }
+                    Window.choice("${transport.name}  ${opts.device}$speed")
                 }
             }
-            pids = ""
-            Window.label(5, if active.kind.is_empty() { "Connect a USB OBD adapter and refresh." } else { "Ready to scan." })
-        } else if event == 2 || event == 3 {
-            let cancel = scanning || (monitoring && event == 3)
-            Window.stop()
-            scanning = false
-            monitoring = false
-            if cancel {
-                Window.label(5, "Stopped.")
-            } else if !active.kind.is_empty() {
-                monitoring = event == 3
-                scanning = !monitoring
-                if scanning { pids = "" }
-                Window.label(5, if monitoring { "Monitoring live data…" } else { "Scanning vehicle…" })
-                start_worker(active, monitoring, pids)
+            if job is .Idle {
+                if auto {
+                    active.kind = ""
+                    let index = Window.selected()
+                    if index >= 0 && index.to_u64() < candidates.len() {
+                        let adapter = candidates[index.to_u64()]
+                        active.kind = "serial"
+                        active.device = adapter.device.clone()
+                        active.baud = adapter.baud
+                    }
+                }
+                let ready = if demo { "Demo ready. Select Scan vehicle to load the recording." }
+                    else { "Ready to connect. Scan only while parked." }
+                Window.label(5, if active.kind.is_empty() { "Disconnected. Check USB access and refresh." } else { ready })
             }
-        } else if event == 9 && !target.is_empty() && !searching && !scanning && !monitoring {
+        } else if event == 7 && job is .Discovering {
+            job = .Idle
+            Window.choices_clear()
+            candidates = std.json.decode<Vec<Adapter>>(worker_output(false)) ?? Vec.new<Adapter>()
+            for adapter in candidates { Window.choice("${adapter.label}   ·   ${adapter.baud} baud") }
+            if candidates.is_empty() { Window.choice("No verified USB adapter") }
+            event = 5
+            continue
+        } else if (event == 2 || event == 3) && (job is .Scanning || job is .Monitoring) {
+            rescan = event == 2 && job is .Monitoring
+            stop_status = "Stopped."
+            job = .Stopping
+            Window.label(5, "Stopping…")
+            Window.stop()
+        } else if event == 10 && job is .Stopping {
+            job = .Idle
+            if rescan {
+                rescan = false
+                event = 2
+                continue
+            }
+            Window.label(5, stop_status)
+        } else if event == 2 && job is .Idle && !active.kind.is_empty() {
+            target = ""
+            observed.clear()
+            Window.reset_gauges()
+            Window.clear_rows()
+            for metric in 0..4u64 { Window.label(metric.to_i32(), "—") }
+            Window.label(4, "")
+            Window.label(6, "Reading diagnostic information…")
+            job = .Scanning
+            Window.label(5, if demo { "Loading simulated readings…" } else { "Connecting and scanning…" })
+            start_worker(active, false, "")
+        } else if event == 3 && job is .Idle && !observed.is_empty() && !active.kind.is_empty() {
+            let requested = selected_pids(observed)
+            job = .Monitoring
+            Window.label(5, if demo { "Simulating selected signals…" } else { "Monitoring selected signals while parked." })
+            start_worker(active, true, std.json.encode(requested))
+        } else if event == 9 && !target.is_empty() && job is .Idle {
             let status = clear_codes(active, target)
             target = ""
-            pids = ""
+            observed.clear()
             Window.label(5, status)
-        } else if event == 4 {
-            show_history()
-        } else if event == 6 || event == 7 {
+        } else if event == 11 && job is .Idle && !snapshot.is_empty() {
+            preview_report(snapshot)
+        } else if event == 4 && job is .Idle {
+            show_history(demo)
+        } else if (event == 6 && job is .Monitoring) || (event == 7 && job is .Scanning) {
             let data = worker_output(false)
-            if (try std.json.Value.parse(data)) is .Ok(record) {
-                if event == 6 {
-                    let _ = render_live(record, true)
-                } else {
-                    render(record, true)
-                    pids = field(record, "supported_pids").encode()
-                    if active.kind != "demo" { target = clear_target(record) }
-                    scanning = false
-                    let warning = worker_output(true).trim()
-                    Window.label(5, if warning.is_empty() { "Scan complete." } else { warning })
-                }
+            let record = std.json.Value.parse(data) ?? std.json.Value.Null
+            if event == 6 && record.is_array() {
+                let _ = render_live(record, true)
+            } else if event == 7 && record.is_object() && field(record, "live_values").is_array() {
+                snapshot = data.clone()
+                render(record, true)
+                observed = observed_pids(record)
+                if !demo { target = clear_target(record) }
+                job = .Idle
+                Window.label(5, scan_status(record, worker_output(true).trim()))
             } else {
+                target = ""
+                observed.clear()
+                job = .Stopping
+                stop_status = "Invalid diagnostic worker output. Run a fresh scan."
                 Window.stop()
-                monitoring = false
-                scanning = false
-                Window.label(5, "Invalid response from scan worker.")
             }
-        } else if event == 8 {
+        } else if event == 8 && !(job is .Stopping) {
+            if job is .Discovering {
+                candidates.clear()
+                Window.choices_clear()
+                Window.choice("Discovery failed")
+            }
             target = ""
-            searching = false
-            monitoring = false
-            scanning = false
+            observed.clear()
+            job = .Idle
             let error = worker_output(false).trim()
             Window.label(5, if error.is_empty() { "Scan worker stopped unexpectedly." } else { error })
         }
-        let unlocked = auto && !searching && !scanning && !monitoring
-        Window.enable_picker(if unlocked && !candidates.is_empty() { 1 } else { 0 })
-        Window.button(0, "Refresh", if unlocked { 1 } else { 0 })
-        Window.button(1, if scanning { "Cancel" } else { "Scan vehicle" }, if active.kind.is_empty() { 0 } else { 1 })
-        Window.button(2, if monitoring { "Stop" } else { "Monitor live" }, if pids.is_empty() { 0 } else { 1 })
-        let can_clear = !target.is_empty() && !monitoring && !searching && !scanning
-        Window.button(4, "Clear codes…", if can_clear { 1 } else { 0 })
+        let idle = job is .Idle
+        let monitoring = job is .Monitoring
+        let scan_enabled = !active.kind.is_empty() && !(job is .Stopping) && !(job is .Discovering)
+        Window.enable_picker(if auto && idle && !candidates.is_empty() { 1 } else { 0 })
+        Window.button(0, "Refresh", if auto && idle { 1 } else { 0 })
+        Window.button(1, if job is .Scanning { "Cancel" } else { "Scan vehicle" }, if scan_enabled { 1 } else { 0 })
+        let can_monitor = monitoring || (idle && !observed.is_empty())
+        Window.button(2, if monitoring { "Stop" } else { "Monitor live" }, if can_monitor { 1 } else { 0 })
+        Window.button(3, "History", if idle { 1 } else { 0 })
+        Window.button(5, "Scan report…", if idle && !snapshot.is_empty() { 1 } else { 0 })
+        Window.button(4, "Clear codes…", if idle && !target.is_empty() { 1 } else { 0 })
         event = Window.event()
     }
+}
+
+test "failed DTC reads do not create an all-clear dashboard" {
+    let partial = std.json.Value.parse("""
+    {"warnings":["Could not read pending DTCs: timeout"],"trouble_codes":[]}
+    """)?
+    let result = trouble_summary(partial)
+    assert result.0 == "Unknown"
+    assert result.1.contains("PENDING\nUnavailable")
+    assert result.1.contains("STORED\nNone reported")
+    assert scan_status(partial, "storage error").contains("Partial scan")
+    assert scan_status(partial, "storage error").contains("storage error")
+    assert trouble_summary(std.json.Value.Null).0 == "Unknown"
+}
+
+test "observed signals exclude unknown values and deduplicate multiple ECUs" {
+    let record = std.json.Value.parse("""
+    {"live_values":[{"key":"rpm"},{"key":"rpm"},{"key":"speed"},{"key":"unknown"}]}
+    """)?
+    assert observed_pids(record) == [12u64, 13u64]
+}
+
+test "malformed historical codes never show a successful empty group" {
+    let row = std.json.Value.parse("""
+    {"warnings":[],"trouble_codes":[{"code":"P0133","status":"stored"},{"code":12}]}
+    """)?
+    let result = trouble_summary(row)
+    assert result.0 == "1 · Partial"
+    assert result.1.contains("P0133")
+    assert !result.1.contains("None reported")
 }

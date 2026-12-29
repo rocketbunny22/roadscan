@@ -40,12 +40,22 @@ priv fn elm_bytes(line: str) -> Vec<u8> fails { TransportError } {
 // With headers off, each ordinary line is a separate ECU response. An optional
 // three-digit length precedes indexed fragments of one larger response.
 priv fn parse_elm(raw: str) -> Vec<Vec<u8>> fails { TransportError } {
+    if raw.len() > 32768 || !std.text.is_ascii(raw) {
+        fail TransportError { message: "Invalid or oversized adapter response" }
+    }
     let lines = std.text.ascii_upper_str(raw).replace("\r", "\n")
     let cleaned = lines.replace(" ", "").replace("\t", "")
     let msg = ElmMessage {}
     let replies: Vec<Vec<u8>> = []
-    for line in cleaned.replace("SEARCHING...", "").replace("SEARCHING", "").lines() {
-        if line.is_empty() || line == "NODATA" { continue }
+    let no_data = false
+    for original in cleaned.lines() {
+        let line = if original.starts_with("SEARCHING...") { original[12..original.len()].clone() }
+            else { original.clone() }
+        if line.is_empty() || line == "SEARCHING" { continue }
+        if line == "NODATA" { no_data = true; continue }
+        if line.len() > 8192 || replies.len() >= 16 {
+            fail TransportError { message: "Oversized adapter response" }
+        }
         let letters = line.replace(".", "")
         for status in [
             "STOPPED", "UNABLETOCONNECT", "BUSINITERROR", "CANERROR",
@@ -62,6 +72,9 @@ priv fn parse_elm(raw: str) -> Vec<Vec<u8>> fails { TransportError } {
                 fail TransportError { message: "Out-of-order indexed adapter response" }
             }
             for b in elm_bytes(line[2..line.len()])? { msg.data.push(b) }
+            if msg.data.len() > 4095 {
+                fail TransportError { message: "Oversized indexed response" }
+            }
             msg.next = (index + 1) % 16
         } else {
             msg.finish(mut replies)?
@@ -70,11 +83,16 @@ priv fn parse_elm(raw: str) -> Vec<Vec<u8>> fails { TransportError } {
                 let n = high + elm_digit(line.byte(1))? * 16 + elm_digit(line.byte(2))?
                 msg.declared = .Some(n)
             } else {
+                if line.len() > 8190 { fail TransportError { message: "Oversized ECU reply" } }
                 replies.push(elm_bytes(line)?)
             }
         }
     }
     msg.finish(mut replies)?
+    if no_data && !replies.is_empty() {
+        fail TransportError { message: "Conflicting data and NO DATA replies" }
+    }
+    if replies.len() > 16 { fail TransportError { message: "Too many ECU responses" } }
     replies
 }
 
@@ -94,6 +112,8 @@ test "ELM keeps multiple ECUs, lengths and indexed fragments distinct" {
 pub extern service Hardware {
     fn clear_serial(fd: i32, mut out: [u8]) -> i32 = "rs_clear_serial"
     fn clear_can(fd: i32) -> i32 = "rs_clear_can"
+    fn observed_at(mut out: [u8]) -> i32 = "rs_observed_at"
+    fn can_lock(fd: i32) -> i32 = "rs_can_lock"
     fn millis() -> u64 = "rs_millis"
     fn close(fd: i32) = "rs_io_close"
     fn ports(mut ports: [u8]) -> i32 = "rs_usb_ports"
@@ -113,6 +133,9 @@ pub struct Transport {
     pub strict: bool = false
     pub replay: Vec<Recording> = []
     priv fd: i32 = -1
+    priv guard: i32 = -1
+    pub sources: Vec<str> = []
+    pub deadline: u64 = 0
     priv connected: bool = false
     priv protocol_ready: bool = false
 }
@@ -125,9 +148,14 @@ pub fn Transport.new(kind: str, device: str, baud: u64) -> Transport {
     Transport { kind: kind.clone(), device: device.clone(), baud, name, replay }
 }
 
+pub fn Transport.is_open(t: Transport) -> bool { t.connected }
+
 pub fn Transport.close(mut t: Transport) needs { Hardware } {
     if t.fd >= 0 { Hardware.close(t.fd) }
+    if t.guard >= 0 { Hardware.close(t.guard) }
+    t.guard = -1
     t.fd = -1
+    t.deadline = 0
     t.connected = false
     t.protocol_ready = false
 }
@@ -138,6 +166,8 @@ priv fn Transport.command(mut t: Transport, cmd: str, timeout: u64) -> str
     let n = Hardware.elm(t.fd, cmd, timeout, mut buf.slice_mut(0, 32768))
     if n < 0 {
         t.close()
+        if n == -2 { fail TransportError { message: "Oversized adapter response to $cmd" } }
+        if n == -3 { fail TransportError { message: "Adapter timed out and lost sync on $cmd" } }
         fail TransportError { message: "Adapter disconnected or lost synchronization during $cmd" }
     }
     if n == 0 { fail TransportError { message: "Adapter timed out while processing $cmd" } }
@@ -146,23 +176,43 @@ priv fn Transport.command(mut t: Transport, cmd: str, timeout: u64) -> str
     }
 }
 
+priv fn device_error(fd: i32, kind: str) -> TransportError {
+    let issue = if fd == -2 { "permission denied. Check device permissions." }
+        else if fd == -3 { "busy. Close the other connection and retry." }
+        else if fd == -4 { "not a serial device." }
+        else { "unavailable. Check the device and connection." }
+    TransportError { message: "$kind $issue" }
+}
+
+priv fn setup_ok(command: str, reply: str) -> bool {
+    let ok = false
+    for part in reply.replace("\r", "\n").lines() {
+        let line = part.trim()
+        if line.is_empty() || line == command { continue }
+        if line == "OK" || (command == "ATZ" && !identify(line).is_empty()) {
+            ok = true
+        } else { return false }
+    }
+    ok
+}
+
 pub fn Transport.connect(mut t: Transport) needs { Hardware } fails { TransportError } {
     t.close()
     errdefer t.close()
     if t.kind == "serial" {
         t.fd = Hardware.tty_open(t.device, t.baud)
-        if t.fd < 0 { fail TransportError { message: "Unable to open serial port ${t.device}" } }
+        if t.fd < 0 { fail device_error(t.fd, "Serial port") }
         for cmd in ["ATZ", "ATE0", "ATL1", "ATS0", "ATH0", "ATSP0"] {
             let reply = std.text.ascii_upper_str(t.command(cmd, 3000)?).trim()
-            if reply.is_empty() || reply == "?" || (cmd != "ATZ" && !reply.contains("OK")) {
+            if !setup_ok(cmd, reply) {
                 fail TransportError { message: "Adapter rejected $cmd" }
             }
         }
     } else if t.kind == "can" {
         t.fd = Hardware.can_open(t.device)
-        if t.fd < 0 {
-            fail TransportError { message: "Unable to open SocketCAN interface ${t.device}" }
-        }
+        if t.fd < 0 { fail device_error(t.fd, "SocketCAN interface") }
+        t.guard = Hardware.can_lock(t.fd)
+        if t.guard < 0 { fail device_error(t.guard, "SocketCAN interface lock") }
     } else if t.kind != "demo" {
         fail TransportError { message: "Unknown transport" }
     }
@@ -173,16 +223,31 @@ pub fn Transport.request(mut t: Transport, payload: Vec<u8>) -> Vec<Vec<u8>>
     needs { Hardware } fails { TransportError } {
     if !allowed(payload) { fail TransportError { message: "Blocked non-diagnostic request" } }
     if !t.connected { fail TransportError { message: "Adapter is not connected" } }
+    t.sources.clear()
+    if t.deadline != 0 && Hardware.millis() >= t.deadline {
+        fail TransportError { message: "Scan time limit reached" }
+    }
     let replies = t.query(payload)?
     if t.strict && !consistent_replies(payload, replies) {
         fail TransportError { message: "Missing, conflicting or malformed ECU replies" }
+    }
+    let rejected = false
+    let positive = false
+    for r in replies {
+        if !matches_query(r, payload) {
+            fail TransportError { message: "Unexpected service or PID in ECU response" }
+        }
+        if r[0] == 0x7f { rejected = true } else { positive = true }
+    }
+    if rejected && positive {
+        fail TransportError { message: "Conflicting negative and positive ECU replies" }
     }
     replies
 }
 
 priv fn Transport.query(mut t: Transport, payload: Vec<u8>) -> Vec<Vec<u8>>
     needs { Hardware } fails { TransportError } {
-    if t.kind == "can" { return can_request(t.fd, payload)? }
+    if t.kind == "can" { return can_request(t.fd, payload, mut t.sources)? }
     let cmd = std.text.ascii_upper_str(std.text.to_hex(payload))
     if t.kind == "demo" {
         let replies = replay_request(t.replay, payload)
@@ -191,13 +256,12 @@ priv fn Transport.query(mut t: Transport, payload: Vec<u8>) -> Vec<Vec<u8>>
     }
     // Automatic protocol selection is deferred to the first diagnostic request.
     let timeout: u64 = if t.protocol_ready { 2000 } else { 15000 }
+    t.protocol_ready = true
     let raw = t.command(cmd, timeout)?
     if t.strict && std.text.ascii_upper_str(raw).replace(" ", "").contains("NODATA") {
         fail TransportError { message: "Adapter reported no data" }
     }
-    let replies = parse_elm(raw)?
-    t.protocol_ready = true
-    replies
+    parse_elm(raw)?
 }
 
 test "replay observes the connection lifecycle and read-only boundary" {
@@ -219,7 +283,7 @@ priv struct Assembly {
 }
 
 priv fn matches_query(data: Vec<u8>, query: Vec<u8>) -> bool {
-    if data.len() >= 3 && data[0] == 0x7F && data[1] == query[0] { return true }
+    if data.len() == 3 && data[0] == 0x7F && data[1] == query[0] { return true }
     if data.is_empty() || data[0] != query[0] + 0x40 { return false }
     query.len() == 1 || (data.len() > 1 && data[1] == query[1])
 }
@@ -228,7 +292,9 @@ priv fn matches_query(data: Vec<u8>, query: Vec<u8>) -> bool {
 // acknowledged only when its payload matches the current read request.
 priv fn Assembly.consume(mut a: Assembly, frame: Vec<u8>, query: Vec<u8>) -> Vec<u8>
     fails { TransportError } {
-    if frame.is_empty() { fail TransportError { message: "Empty CAN frame" } }
+    if frame.is_empty() || frame.len() > 8 {
+        fail TransportError { message: "Invalid CAN frame length" }
+    }
     let kind = frame[0] >> 4
     let low = frame[0] & 15
     if kind == 0 {
@@ -237,7 +303,10 @@ priv fn Assembly.consume(mut a: Assembly, frame: Vec<u8>, query: Vec<u8>) -> Vec
             fail TransportError { message: "Invalid ISO-TP single frame" }
         }
         let response = frame.slice(1, n + 1)
-        if matches_query(response, query) { return response }
+        if matches_query(response, query) {
+            if a.expected != 0 { fail TransportError { message: "Interleaved ISO-TP frames" } }
+            return response
+        }
         return []
     }
     if kind == 1 {
@@ -256,6 +325,9 @@ priv fn Assembly.consume(mut a: Assembly, frame: Vec<u8>, query: Vec<u8>) -> Vec
         fail TransportError { message: "Unexpected ISO-TP frame" }
     }
     if low != a.sequence { fail TransportError { message: "ISO-TP sequence error" } }
+    if frame.len() != 8 && a.data.len() + frame.len() - 1 < a.expected {
+        fail TransportError { message: "Short non-final ISO-TP frame" }
+    }
     a.sequence = (low + 1) & 15
     for i in 1..frame.len() {
         a.data.push(frame[i])
@@ -276,7 +348,7 @@ priv fn drain_can(fd: i32) needs { Hardware } fails { TransportError } {
     }
 }
 
-priv fn can_request(fd: i32, payload: Vec<u8>) -> Vec<Vec<u8>>
+priv fn can_request(fd: i32, payload: Vec<u8>, mut sources: Vec<str>) -> Vec<Vec<u8>>
     needs { Hardware } fails { TransportError } {
     drain_can(fd)?
     let buf: Vec<u8> = Vec.filled(9, 0)
@@ -285,19 +357,34 @@ priv fn can_request(fd: i32, payload: Vec<u8>) -> Vec<Vec<u8>>
     let assemblies = Vec.filled(8, Assembly {})
     let deadline = Hardware.millis() + 2000
     let end = deadline
+    let frames: u64 = 0
     while true {
         let now = Hardware.millis()
         if now >= end { break }
         let n = Hardware.can_recv(fd, end - now, mut buf.slice_mut(0, 9))
         if n == 0 { break }
         if n < 0 { fail TransportError { message: "Could not receive CAN frame" } }
+        frames += 1
+        if frames > 8192 || n > 9 || n < 2 || buf[0] > 7 {
+            fail TransportError { message: "Invalid or excessive CAN frames" }
+        }
         let ecu = buf[0].to_u64()
+        let source = "0x7${hex_byte(0xe8 + ecu)}"
         let frame = buf.slice(1, n.to_u64())
+        let pending = assemblies[ecu].expected > 0
         let reply = assemblies[ecu].consume(frame, payload)?
         if !reply.is_empty() {
+            if sources.contains(source) {
+                fail TransportError { message: "Duplicate response from CAN ECU $source" }
+            }
+            sources.push(source)
             replies.push(reply)
             end = std.num.min(deadline, Hardware.millis() + 50)
-        } else if frame[0] >> 4 == 1 && assemblies[ecu].expected != 0 {
+            for a in assemblies {
+                if a.expected > 0 { end = deadline }
+            }
+        } else if !pending && assemblies[ecu].expected != 0 {
+            end = deadline
             if Hardware.can_continue(fd, ecu) < 0 {
                 fail TransportError { message: "Could not send ISO-TP flow control" }
             }
@@ -381,12 +468,14 @@ pub fn discover() -> Vec<Adapter> needs { Hardware } {
     if n <= 0 { return [] }
     let devices = std.text.from_utf8(buf.slice(0, n.to_u64())) ?? ""
     let found: Vec<Adapter> = []
+    let deadline = Hardware.millis() + 15000
     for port in devices.lines() {
         if port.len() < 2 { continue }
         let device = port[1..port.len()].clone()
         let rates: Vec<u64> = if port.starts_with("+") { [115200, 38400, 9600] }
             else { [38400, 115200, 9600] }
         for baud in rates {
+            if Hardware.millis() >= deadline { break }
             let identifier = probe(device, baud)
             if !identifier.is_empty() {
                 let label = "$device — $identifier"
@@ -463,5 +552,55 @@ test "only unambiguous mode 04 acknowledgements are accepted" {
     assert serial_ack("44\r\n44\r")
     for raw in ["", "04", "44 00", "7F0411", "44\r7F0411", "44\rNO DATA", "STOPPED"] {
         assert !serial_ack(raw)
+    }
+}
+
+test "seeded malformed CAN and ELM inputs remain bounded and do not trap" {
+    let seed: u64 = 23
+    for i in 0..512u64 {
+        let bytes: Vec<u8> = []
+        for j in 0..(i % 10) {
+            seed = (seed * 48271) % 2147483647
+            bytes.push((seed % 256).to_u8())
+        }
+        let a = Assembly {}
+        let reply = a.consume(bytes, [1, 12]) ?? Vec.new<u8>()
+        if !reply.is_empty() { assert matches_query(reply, [1, 12]) }
+        let parsed = parse_elm(std.text.to_hex(bytes)) ?? Vec.new<Vec<u8>>()
+        assert parsed.len() <= 1
+    }
+    for invalid in ["41SEARCHING0C0000", "NO DATA\r410C0000", "410Cあ", "0: 41\r3: 01"] {
+        assert (try parse_elm(invalid)).is_err()
+    }
+}
+
+test "a second CAN first frame cannot replace or renew flow control for the current ECU" {
+    let a = Assembly {}
+    let q: Vec<u8> = [9, 2]
+    let first: Vec<u8> = [16, 20, 73, 2, 1, 65, 65, 65]
+    assert a.consume(first, q)?.is_empty()
+    assert (try a.consume(first, q)).is_err()
+    assert (try a.consume([3, 73, 2, 1], q)).is_err()
+    assert (try a.consume([33, 65], q)).is_err()
+    assert (try a.consume([33, 65, 65, 65, 65, 65, 65, 65, 65], q)).is_err()
+    assert a.consume([16, 20, 65, 5, 1, 0, 0, 0], q)?.is_empty()
+    assert a.expected == 20 && a.data.len() == 6
+}
+
+test "connected replay cannot return a stale PID or malformed negative reply" {
+    provide { Hardware } {
+        let t = Transport.new("demo", "", 0)
+        t.connect()?
+        t.replay = [Recording { request: [1, 12], responses: [[65, 13, 50]] }]
+        assert (try t.request([1, 12])).is_err()
+        t.replay[0].responses = [[127, 1]]
+        assert (try t.request([1, 12])).is_err()
+        t.deadline = Hardware.millis()
+        t.replay[0].responses = [[65, 12, 0, 0]]
+        assert (try t.request([1, 12])).is_err()
+        t.close()
+        t.connect()?
+        assert t.request([1, 12])?.len() == 1
+        t.close()
     }
 }

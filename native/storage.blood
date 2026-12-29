@@ -4,6 +4,7 @@ extern service Database {
     fn open(path: [u8]) -> i32 = "rs_open_db"
     fn close() = "rs_close_db"
     fn query(sql: [u8], param: [u8]) -> i32 = "rs_query"
+    fn changes() -> i32 = "rs_changes"
     fn step() -> i32 = "rs_step"
     fn copy(failed: i32, mut data: [u8]) -> u64 = "rs_copy"
     fn write_file(path: [u8], data: [u8]) -> i32 = "rs_write_file"
@@ -14,6 +15,7 @@ pub struct AppError { message: str }
 fn db_text(failed: i32) -> str needs { Database } fails { AppError } {
     let data = std.bytes.Bytes.new()
     let n = Database.copy(failed, mut data.slice_mut(0, 0))
+    if n > 1048576 { fail AppError { message: "History row exceeds 1 MiB" } }
     data.resize(n, 0)
     if Database.copy(failed, mut data.slice_mut(0, n)) != n {
         fail AppError { message: "Could not read SQLite result" }
@@ -30,31 +32,84 @@ fn execute(sql: str, param: str) needs { Database } fails { AppError } {
 }
 
 fn history(payload: str, limit: u64) -> Vec<str> needs { Database, std.sys.Env, std.sys.Fs } fails { AppError } {
+    query_history(payload, limit, 0)?
+}
+
+// id zero selects the latest saved scan. A report never needs to load all history.
+pub fn history_row(id: u64) -> str needs { Database, std.sys.Env, std.sys.Fs } fails { AppError } {
+    let rows = query_history("", 1, id)?
+    if rows.is_empty() { fail AppError { message: "No matching scan in history" } }
+    rows[0].clone()
+}
+
+// History reads merge the row id, timestamp and VIN into the JSON object.
+// Reserve space for those keys and values and enforce the same collection
+// limits before a scan can enter the shared database.
+priv fn validate_insert(payload: str) fails { AppError } {
+    let record = parse_record(payload)?
+    if payload.len() > 1048576 - 1024 || record.len() > 61 {
+        fail AppError { message: "Scan exceeds history capacity" }
+    }
+}
+
+priv fn query_history(payload: str, limit: u64, id: u64) -> Vec<str>
+    needs { Database, std.sys.Env, std.sys.Fs } fails { AppError } {
+    if !payload.is_empty() { validate_insert(payload)? }
     let .Some(home) = std.sys.Env.var_non_empty("HOME") else {
         fail AppError { message: "HOME is unset" }
     }
-    let dir = "$home/.local/share/roadscan"
+    if !home.starts_with("/") { fail AppError { message: "HOME must be absolute" } }
+    let dir = "$home/.local/share"
     std.sys.Fs.make_dir_all(dir) catch {
-        std.sys.IoError { .. } => fail AppError { message: "Cannot create $dir" }
+        std.sys.IoError { .. } => fail AppError { message: "Cannot create local history directory" }
     }
-    if Database.open("$dir/scans.db") == 0 { fail db_error() }
+    if Database.open("$dir/roadscan/scans.db") == 0 { fail db_error() }
     defer Database.close()
     execute("CREATE TABLE IF NOT EXISTS scans (id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, vin TEXT, payload TEXT NOT NULL)", "")?
     if !payload.is_empty() {
         execute(r"INSERT INTO scans (started_at, vin, payload) VALUES (json_extract(?1,'$.started_at'),json_extract(?1,'$.vin'),?1)", payload)?
+        // SQLITE_DONE also covers an INSERT silently skipped by a trigger.
+        if Database.changes() != 1 { fail AppError { message: "Scan was not saved" } }
         return []
     }
-    let sql = r"SELECT json_set(payload,'$.id',id,'$.started_at',started_at,'$.vin',vin) FROM scans ORDER BY id DESC"
-    if limit > 0 { sql.push(" LIMIT $limit") }
-    if Database.query(sql, "") == 0 { fail db_error() }
+    let sql = r"SELECT CASE WHEN json_type(payload)='object' THEN json_set(payload,'$.id',id,'$.started_at',started_at,'$.vin',vin) END FROM scans"
+    let param = ""
+    if id > 0 {
+        sql.push(" WHERE id = ?1")
+        param = "$id"
+    } else {
+        sql.push(" ORDER BY id DESC")
+        if limit > 0 {
+            sql.push(" LIMIT ?1")
+            param = "$limit"
+        }
+    }
+    if Database.query(sql, param) == 0 { fail db_error() }
+    let total: u64 = 0
     let rows: Vec<str> = []
     loop {
         let status = Database.step()
         if status == 0 { break }
         if status != 1 { fail db_error() }
-        rows.push(db_text(0)?)
+        let row = db_text(0)?
+        total += row.len()
+        if total > 8388608 || rows.len() >= 8192 {
+            fail AppError { message: "History exceeds 8 MiB or 8192 scans. Use a smaller limit or report one scan." }
+        }
+        let _ = parse_record(row)?
+        rows.push(move row)
     }
     rows
+}
+
+// Quoting alone does not stop spreadsheet applications evaluating formulas.
+priv fn safe_cell(value: str) -> str {
+    let first = value.trim()
+    let risky = first.starts_with("=") || first.starts_with("@") ||
+        first.starts_with("+") || first.starts_with("-") ||
+        value.starts_with("\t") || value.starts_with("\r") || value.starts_with("\n")
+    let escaped = value.replace("\"", "\"\"")
+    if risky { "\"'$escaped\"" } else { "\"$escaped\"" }
 }
 
 fn csv(rows: Vec<str>) -> str fails { std.json.Bad } {
@@ -69,8 +124,7 @@ fn csv(rows: Vec<str>) -> str fails { std.json.Bad } {
             let value = if key == "vin" && field.is_null() { "" } else {
                 field.as_str().unwrap_or(field.encode())
             }
-            let escaped = value.replace("\"", "\"\"")
-            cells.push("\"$escaped\"")
+            cells.push(safe_cell(value))
         }
         out.push(std.text.join(cells, ","))
         out.push("\r\n")
@@ -84,4 +138,18 @@ test "CSV quotes nested fields and keeps missing VIN empty" {
     """] )?
     assert text.contains("\"1\",\"null\",\"\"")
     assert text.contains("[\"\"one,two\"\"]")
+}
+
+test "CSV prevents formula evaluation behind leading spaces and tabs" {
+    assert safe_cell("  =1") == "\"'  =1\""
+    assert safe_cell("\t+1") == "\"'\t+1\""
+    assert safe_cell("@name") == "\"'@name\""
+    assert safe_cell("value") == "\"value\""
+}
+
+test "storage reserves room for database metadata before insertion" {
+    let keys: Vec<str> = []
+    for i in 0..62u64 { keys.push("\"k$i\":1") }
+    let body = std.text.join(keys, ",")
+    assert (try validate_insert("{$body}")).is_err()
 }

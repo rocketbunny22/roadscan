@@ -1,5 +1,9 @@
 # RoadScan
 
+> **Experimental • simulation only. Release blocked pending [safety review](docs/SAFETY_REVIEW.md).** Existing guarded clearing remains available outside demo. Use the explicit demo commands below. Launching without arguments can start USB discovery.
+
+[Build evidence](docs/BUILD_STATUS.md) · [Release notes](docs/RELEASE_NOTES.md) · [Compatibility](docs/compatibility.md) · [Roadmap](docs/ROADMAP.md)
+
 RoadScan is a Linux OBD-II scanner written in Blood. It supports
 ELM327 USB serial adapters, standard 11-bit SocketCAN with ISO-TP, and a
 recorded demo. It reads supported PIDs, readiness, live data, VINs and stored,
@@ -17,6 +21,7 @@ directory. Locally built images are in `dist/`. The image bundles Qt and
 SQLite. You do not need Python, Blood, or a vehicle to try the demo.
 
 ```bash
+sha256sum -c RoadScan-native-x86_64.AppImage.sha256
 chmod +x RoadScan-native-x86_64.AppImage
 ./RoadScan-native-x86_64.AppImage demo
 ./RoadScan-native-x86_64.AppImage --demo
@@ -36,6 +41,12 @@ export PATH="$HOME/.local/bin:$PATH"
 roadscan-native gui --demo
 ```
 
+Use a trusted checksum. To uninstall this copy, remove only
+`~/.local/bin/roadscan-native`. Local history and saved reports remain.
+For systems without FUSE, add `--appimage-extract-and-run` before either
+demo command. If Qt cannot load a display plugin, check the session type and
+installed system libraries. A build from a newer system may require newer glibc.
+
 ### Build from source
 
 Run the commands from the repository root. Install Clang 16+, a C++17 compiler,
@@ -49,24 +60,25 @@ For Ubuntu 24.04 use
 
 ```bash
 sudo apt update
-sudo apt install build-essential clang pkg-config qt6-base-dev qt6-qpa-plugins libsqlite3-dev curl python3
+sudo apt install build-essential clang pkg-config qt6-base-dev qt6-qpa-plugins qt6-wayland libsqlite3-dev curl python3
 ```
 
 Check `blood --version`. If [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19)
-is missing, download and review the official installer, then install the version
-used by CI. This selects the new toolchain for your user account.
+is missing, use the pinned Linux x86-64 archive from CI in a new directory.
+Keep the compiler with its standard library and notices.
 
 ```bash
-installer="$(mktemp)"
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh -o "$installer"
-less "$installer"
-sh "$installer" --version 0.0.19
-export PATH="$HOME/.blood/bin:$PATH"
+mkdir -p build
+tools="$(mktemp -d "$PWD/build/blood.XXXXXXXX")"
+curl -fLsS --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o "$tools/blood.tar.gz" &&
+  echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  $tools/blood.tar.gz" | sha256sum -c - &&
+  tar -xzf "$tools/blood.tar.gz" -C "$tools" &&
+  chmod +x "$tools/blood" &&
+  export PATH="$tools:$PATH"
 blood --version
 ```
 
-Build the native bindings and executable together. Run the demo and tests
-before connecting a vehicle.
+With Blood 0.0.19 on PATH, build the bindings and executable together.
 
 ```bash
 make -C native
@@ -82,68 +94,90 @@ bind Linux I/O, SQLite and Qt. Rebuild with Make after editing bindings.
 
 ## Scan and review history
 
-Only connect to a safely parked vehicle. Use normal device permissions.
-RoadScan does not configure the CAN interface. Launch `gui` without arguments
-for verified USB adapter discovery or choose a transport explicitly.
+In `gui --demo`, click **Scan vehicle**, then **Scan report…** to preview
+and optionally save the masked snapshot. Demo does not read or write scan
+history. Monitoring does not record sessions.
+
+For existing local history the desktop lists the latest 50 scans with a
+filter and masked report preview. These native CLI examples use saved data.
 
 ```bash
-./native/roadscan gui
-./native/roadscan gui --can-channel can0
-./native/roadscan scan --serial-port /dev/ttyUSB0 --baud 38400
-./native/roadscan scan --can-channel can0
 ./native/roadscan history --limit 20
+./native/roadscan report --output latest.txt
+./native/roadscan report --id 1 --output first.txt
 ./native/roadscan export --format csv --output scans.csv
 ./native/roadscan export --format json --output scans.json
 ```
 
-The default serial speed is 38400 baud. Discovery also tries 115200 and 9600.
-The dashboard runs discovery, scans and monitoring in child processes.
-Real scans use the existing SQLite database at `~/.local/share/roadscan/scans.db`.
-Demo scans and monitoring do not write history. Exports may contain VINs.
-See [hardware validation](docs/compatibility.md) for the current test scope.
+**Private data.** Scan and history JSON, the history viewer and the shared
+`~/.local/share/roadscan/scans.db` can contain complete VINs. Storage is local
+and unencrypted. Back up the database privately. The app does not expire or
+delete history. Check existing file permissions. New exports replace writable
+regular files atomically with owner-only access. Use a fresh destination.
+Native reports and exports mask VINs by default, retaining the last four
+characters. Only add `--include-vin` when you intend to retain full identifiers.
+Review free text, paths and dates before sharing. CSV includes spreadsheet
+formula protection. These defaults apply to the native app only.
+
+History reads are bounded to 1 MiB per row, 8 MiB and 8,192 rows per query.
+Reduce the history limit or request a single report if exceeded. For a busy
+database, close other writers and retry. A save warning means the displayed
+scan may exist only in memory. Use **Scan report…** before another scan.
+
+The existing hardware CLI syntax is listed in `./native/roadscan --help`.
+Serial defaults to 38400 baud. Discovery can also try 115200 and 9600.
+For access errors, check device ownership and group membership. Avoid running
+as root. Stop other adapter users on a busy link. RoadScan does not configure
+CAN interfaces. Physical validation remains [pending](docs/compatibility.md).
+
+## Monitor live PIDs
+
+After scanning, choose one to four observed numeric signals and select
+**Monitor live**. Each menu shows the hexadecimal Mode 01 PID. Stop before
+changing the selection. The scan table includes text and multiple-controller
+values. Monitoring polls the selected signals, with a table fallback for
+text-only results. Filter by sensor name. The displayed rate measures received
+batches. Each batch is followed by a 0.5 to 2 second pause. A reading older
+than five seconds is marked stale. Missing or ambiguous samples leave gaps.
+
+Each graph and its minimum and maximum cover the most recent 60 samples from
+this monitoring session. Each point represents one poll, and the interval
+depends on the adapter and how many PIDs the vehicle supports. Dial endpoints
+are display scales, not fault thresholds. The number shows the actual reading
+even if the arc reaches the end of the scale. **Multiple** means controllers
+reported different values. **No reading** means the current poll omitted that
+sensor. **Stop** freezes the last sample. Restart monitoring to reset the trends.
+
+Try this with `./native/roadscan gui --demo`. The scan uses the recorded
+snapshot and monitoring simulates changing sensor values without hardware.
 
 ## Clear emissions codes
 
-**Only use this after recording the information you need.** Mode 04 can erase
-stored and pending emissions codes, freeze frames and monitor results across
-multiple controllers. It resets inspection readiness and cannot repair faults.
-See the [Snap-on service mode guide](https://www.snapon.com/DiagnosticsManuals/SolusPlus%20AU/Content/Common/SMX_Scanner/OBDII%20Service%20Modes.htm).
-[Permanent codes](https://www.bar.ca.gov/obd-test-reference) remain until the
-vehicle verifies the fault has been resolved.
-
-1. Park safely, switch the engine off and keep the ignition on. Open the
-   dashboard with a real adapter and click **Scan vehicle**.
-2. Review the VIN and codes. Stop live monitoring. **Clear codes** requires
-   a VIN and at least one stored or pending code.
-3. Select **Clear codes**, check the vehicle and adapter in the dialog,
-   tick the parked/engine-off confirmation and type exactly `CLEAR`.
-   Select **Cancel** to leave without sending the command.
-4. Keep the vehicle stationary with the engine off until verification ends.
-   RoadScan saves a fresh snapshot, checks identity and requires zero RPM and
-   speed. Missing data, scan warnings or a failed save block the request.
-5. Review the status and history. RoadScan sends at most one request and saves
-   a verification scan after acknowledgement. If the outcome is unknown,
-   run a fresh scan. Do not repeat the request automatically.
-
-The snapshot cannot restore erased records. See the [safety design](docs/clearing.md)
-and [hardware validation notes](docs/compatibility.md).
+The existing guarded Mode 04 workflow remains in the dashboard outside demo.
+It can erase diagnostic evidence. **Do not test clearing on a vehicle.**
+See the [existing design](docs/clearing.md) and [release block](docs/SAFETY_REVIEW.md).
 
 ## Build a Linux AppImage
 
-With qmake6 and appimagetool available, run the following commands from the
-repository root. The tool may download its Linux runtime during packaging.
-For an offline build, set `APPIMAGE_RUNTIME` to a local runtime file for the
-target architecture.
+From the repository root with the native toolchain and qmake6 installed,
+install `rsvg-convert` (Arch `librsvg`, Ubuntu `librsvg2-bin`) and fetch pinned tools once into a new directory. The build rechecks both hashes.
+If a pinned asset expires, stop and review its replacement before updating the
+manifest. Offline builds can point `APPIMAGETOOL` and `APPIMAGE_RUNTIME` at
+the same verified files.
 
 ```bash
-APPIMAGETOOL=/path/to/appimagetool ./packaging/build-native-appimage.sh
-./dist/RoadScan-native-x86_64.AppImage --demo
-./dist/RoadScan-native-x86_64.AppImage demo
+mkdir -p build
+./packaging/fetch-native-tools.sh build/native-tools
+./packaging/build-native-appimage.sh
+(cd dist && sha256sum -c RoadScan-native-x86_64.AppImage.sha256)
+./packaging/smoke-native.sh dist/RoadScan-native-x86_64.AppImage
 ```
 
-The first launch command opens the dashboard. The second prints JSON.
-The image bundles Qt and SQLite and uses host Linux graphics and system
-libraries. Build on the oldest distribution you intend to support.
+The smoke test extracts the demo into an isolated home and checks offscreen
+startup. Set `ROADSCAN_TEST_X11=1` or `ROADSCAN_TEST_WAYLAND=1` in a matching
+desktop session for a brief visible startup test. Host system libraries and
+graphics drivers are required. Build on the oldest targeted distribution.
+Review the [release checklist](docs/RELEASE_CHECKLIST.md) before distribution.
 
 ## Original Python application
 
